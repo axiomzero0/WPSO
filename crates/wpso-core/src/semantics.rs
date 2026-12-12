@@ -60,12 +60,26 @@ pub struct EvalOutcome {
     pub flag: Option<bool>,
 }
 
+/// Whether [`bit_width`] is defined for the kind. The evaluator
+/// declines composite kinds (returns `None`) instead of panicking:
+/// valid modules can carry casts and comparisons over composite
+/// operands (the structural verifier checks only operand
+/// agreement), and failing closed beats crashing the job.
+#[must_use]
+pub fn has_bit_width(kind: TypeKind) -> bool {
+    !matches!(
+        kind,
+        TypeKind::Unit | TypeKind::Never | TypeKind::Array | TypeKind::Struct | TypeKind::Union
+    )
+}
+
 /// The bit width of a type kind under the LP64 layout model.
 ///
 /// # Panics
 ///
-/// Panics for non-scalar kinds; the evaluator only sees scalar kinds
-/// because the rewrite domain excludes everything else.
+/// Panics for kinds without a bit width (see [`has_bit_width`]);
+/// callers that consume untrusted kinds must check first, as
+/// [`eval`] does.
 #[must_use]
 pub fn bit_width(kind: TypeKind) -> u32 {
     match kind {
@@ -109,9 +123,13 @@ fn sign_extend(bits: u64, width: u32) -> i64 {
 /// result.
 ///
 /// Returns `None` for operand combinations outside the defined
-/// domain, as documented in the module header.
+/// domain, as documented in the module header, and for kinds
+/// without a bit width (see [`has_bit_width`]).
 #[must_use]
 pub fn eval(opcode: Opcode, kind: TypeKind, lhs: u64, rhs: u64) -> Option<EvalOutcome> {
+    if !has_bit_width(kind) {
+        return None;
+    }
     let width = bit_width(kind);
     let a = lhs & mask(width);
     let b = rhs & mask(width);

@@ -89,8 +89,12 @@ impl<'g> Extractor<'g> {
             if self.graph.canonical(node.class()) != class {
                 continue;
             }
-            let mut visiting = vec![false; self.graph.class_count()];
-            let Some(cost) = self.node_cost(index, &mut visiting) else {
+            // Every member competes with its own cost - the node's
+            // static weight plus its child classes' memoized costs -
+            // not with the class-level memo, so the cost model
+            // actually selects the member (a folded constant beats
+            // the operation that computes it).
+            let Some(cost) = self.member_cost(index) else {
                 continue;
             };
             let candidate = NodeId(u32::try_from(index).ok()?);
@@ -105,6 +109,23 @@ impl<'g> Extractor<'g> {
             }
         }
         best.map(|(_, node)| node)
+    }
+
+    /// The cost of one node on its own: the symbol's static weight
+    /// plus the child classes' costs. A child with no admissible
+    /// member makes this member inadmissible.
+    fn member_cost(&mut self, index: usize) -> Option<u64> {
+        let node = self.graph.node(index);
+        let mut total = symbol_weight(node.symbol(), &self.weights);
+        for child in node.children() {
+            let child_class = self.graph.canonical(*child);
+            let child_cost = self.class_cost(child_class);
+            if child_cost == u64::MAX {
+                return None;
+            }
+            total = total.saturating_add(child_cost);
+        }
+        Some(total)
     }
 
     /// The computed cost of a class, or `u64::MAX` when no member is

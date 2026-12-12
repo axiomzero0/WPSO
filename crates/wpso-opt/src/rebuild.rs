@@ -133,7 +133,12 @@ pub fn rebuild_function(
     id_start: u32,
 ) -> RebuiltFunction {
     let function = &module.functions[function_index as usize];
-    let mut next_id = id_start.max(module.values.last().map_or(1, |(v, _, _)| v.0 + 1).max(1));
+    // The max id scans the whole table (values need not be sorted);
+    // a saturated max leaves no free fresh id, so every fresh id
+    // collides and the structural verifier rejects the output -
+    // fail closed rather than wrapping the id space.
+    let max_id = module.values.iter().map(|(v, _, _)| v.0).max();
+    let mut next_id = id_start.max(max_id.map_or(1, |max| max.saturating_add(1)));
     let mut value_map: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     for param in &function.params {
         value_map.insert(param.value, param.value);
@@ -533,6 +538,26 @@ impl BlockRebuilder<'_> {
         if let Some(existing) = self.materialized.get(&class) {
             return Some(*existing);
         }
+        // A class with a decided constant materializes one of its
+        // constant members regardless of the configured weights: the
+        // class's value is that constant, and a constant member is
+        // always the safe representative (a checked flag class that
+        // folded must never emit its site mid-block, whatever the
+        // weights say).
+        if matches!(self.graph.class_constant(class), Some(ConstValue::Known(_))) {
+            for index in 0..self.graph.node_count() {
+                let node = self.graph.node(index);
+                if self.graph.canonical(node.class()) != class {
+                    continue;
+                }
+                if matches!(node.symbol(), Symbol::Const { .. } | Symbol::ConstBool(_)) {
+                    let node_index = NodeId(u32::try_from(index).ok()?);
+                    let result = self.materialize_node(node_index, &node, false)?;
+                    self.materialized.insert(class, result);
+                    return Some(result);
+                }
+            }
+        }
         let node_index = self.extractor.best_node(class)?;
         let node = self.graph.node(node_index.0 as usize);
         if let Symbol::Op {
@@ -873,17 +898,18 @@ pub fn rebuild_module(module: &Module, config: &JobConfig) -> RebuiltModule {
     let mut all_definitions: Vec<BTreeMap<ValueId, TypeId>> =
         vec![BTreeMap::new(); module.functions.len()];
 
-    let mut next_id: u32 = module.values.last().map_or(1, |(v, _, _)| v.0 + 1).max(1);
+    let mut next_id: u32 = module
+        .values
+        .iter()
+        .map(|(v, _, _)| v.0)
+        .max()
+        .map_or(1, |max| max.saturating_add(1));
     for (function_index, function) in module.functions.iter().enumerate() {
         if function.is_extern {
             functions.push(function.clone());
             function_reports.push(FunctionReport::default());
             value_maps.push(BTreeMap::new());
-            let mut definitions = BTreeMap::new();
-            for param in &function.params {
-                definitions.insert(param.value, param.ty);
-            }
-            all_definitions[function_index] = definitions;
+            all_definitions[function_index] = extern_definitions(module, function);
             continue;
         }
         let function_id =
@@ -964,6 +990,30 @@ pub fn rebuild_module(module: &Module, config: &JobConfig) -> RebuiltModule {
         function_reports,
         value_maps,
     }
+}
+
+/// The definitions of a cloned extern function: its parameters and,
+/// when it carries a body (the parser accepts blocks for extern
+/// functions and the verifier checks those bodies), its
+/// instructions' results and trap flags with their original types,
+/// so the assembled values table does not mis-type them.
+fn extern_definitions(module: &Module, function: &Function) -> BTreeMap<ValueId, TypeId> {
+    let mut definitions = BTreeMap::new();
+    for param in &function.params {
+        definitions.insert(param.value, param.ty);
+    }
+    for block in &function.blocks {
+        for instruction in &block.instructions {
+            for value in [instruction.result, instruction.aux] {
+                if let Some(value) = value
+                    && let Some(ty) = module.value_type(value)
+                {
+                    definitions.insert(value, ty);
+                }
+            }
+        }
+    }
+    definitions
 }
 
 /// Prunes type-table entries no definition, parameter, return type,

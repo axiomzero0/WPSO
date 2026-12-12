@@ -399,14 +399,14 @@ impl EGraph {
 
     /// Rebuilds the congruence-closure invariants: canonicalizes every
     /// node's children with `find`, re-keys the table, and unions
-    /// classes whose nodes became congruent. Returns how many merge
-    /// rounds it ran; a full rebuild repeats until a fixpoint or the
-    /// round bound, and reports whether it reached the fixpoint.
+    /// classes whose nodes became congruent. Repeats until a fixpoint
+    /// or the round bound, and returns whether the fixpoint was
+    /// reached (`true`) or the round bound stopped the loop (`false`).
     ///
     /// # Errors
     ///
-    /// Returns [`CapacityError`] when the table or slabs are
-    /// exhausted mid-rebuild; the graph stays usable with the last
+    /// Returns [`CapacityError`] when the class slab is exhausted
+    /// mid-rebuild by a union; the graph stays usable with the last
     /// consistent keying.
     pub fn rebuild(&mut self, max_rounds: usize) -> Result<bool, CapacityError> {
         let mut rounds = 0;
@@ -443,8 +443,16 @@ impl EGraph {
                 && existing.0 as usize != index
             {
                 let existing_class = self.nodes.get(existing.0 as usize).class();
-                let _ = self.union(existing_class, node.class)?;
-                merged = true;
+                let existing_root = self.find(existing_class);
+                let node_root = self.find(node.class());
+                if existing_root != node_root {
+                    let _ = self.union(existing_root, node_root)?;
+                    merged = true;
+                }
+                // The key is already present and maps to a node of
+                // the same class; re-inserting would duplicate the
+                // entry, so the earlier entry stays authoritative.
+                continue;
             }
             self.table_insert(
                 key,
@@ -491,7 +499,10 @@ impl EGraph {
         };
         let mut bits = [0u64; 2];
         for (index, child) in node.children().iter().enumerate() {
-            match self.class_constant(*child) {
+            // The child ids can predate a union: read the analysis
+            // through the class's representative, never a stale
+            // absorbed slot.
+            match self.class_constant(self.canonical(*child)) {
                 Some(ConstValue::Known(value)) => bits[index] = value,
                 _ => return None,
             }
@@ -575,79 +586,75 @@ fn key_of(symbol: &Symbol, children: &[ClassId; 3], arity: u8) -> SymbolKey {
     }
 }
 
-/// The stable ordinal of an opcode for table ordering.
+/// The stable ordinal of an opcode for table ordering. The match is
+/// exhaustive so a new `Opcode` variant is a compile error here
+/// instead of silently colliding with another opcode's ordinal.
 fn opcode_index(opcode: Opcode) -> u16 {
-    let keywords = [
-        ("const_int", Opcode::ConstInt),
-        ("const_float", Opcode::ConstFloat),
-        ("const_bool", Opcode::ConstBool),
-        ("const_char", Opcode::ConstChar),
-        ("load", Opcode::Load),
-        ("store", Opcode::Store),
-        ("alloca", Opcode::AllocaStack),
-        ("alloca_static", Opcode::AllocaStatic),
-        ("add", Opcode::Add),
-        ("sub", Opcode::Sub),
-        ("mul", Opcode::Mul),
-        ("div", Opcode::Div),
-        ("rem", Opcode::Rem),
-        ("checked_add", Opcode::CheckedAdd),
-        ("checked_sub", Opcode::CheckedSub),
-        ("checked_mul", Opcode::CheckedMul),
-        ("checked_div", Opcode::CheckedDiv),
-        ("checked_rem", Opcode::CheckedRem),
-        ("checked_shl", Opcode::CheckedShl),
-        ("checked_shr", Opcode::CheckedShr),
-        ("wrapping_add", Opcode::WrappingAdd),
-        ("wrapping_sub", Opcode::WrappingSub),
-        ("wrapping_mul", Opcode::WrappingMul),
-        ("wrapping_shl", Opcode::WrappingShl),
-        ("wrapping_shr", Opcode::WrappingShr),
-        ("bit_and", Opcode::BitAnd),
-        ("bit_or", Opcode::BitOr),
-        ("bit_xor", Opcode::BitXor),
-        ("shift_left", Opcode::ShiftLeft),
-        ("shift_right", Opcode::ShiftRight),
-        ("cmp_eq", Opcode::CmpEq),
-        ("cmp_ne", Opcode::CmpNe),
-        ("cmp_lt", Opcode::CmpLt),
-        ("cmp_le", Opcode::CmpLe),
-        ("cmp_gt", Opcode::CmpGt),
-        ("cmp_ge", Opcode::CmpGe),
-        ("logical_and", Opcode::LogicalAnd),
-        ("logical_or", Opcode::LogicalOr),
-        ("logical_not", Opcode::LogicalNot),
-        ("bit_not", Opcode::BitNot),
-        ("neg", Opcode::Neg),
-        ("select", Opcode::Select),
-        ("branch", Opcode::Branch),
-        ("cond_branch", Opcode::CondBranch),
-        ("unreachable", Opcode::Unreachable),
-        ("call_direct", Opcode::CallDirect),
-        ("call_indirect", Opcode::CallIndirect),
-        ("call_extern", Opcode::CallExtern),
-        ("ret", Opcode::Ret),
-        ("cast_bitcast", Opcode::CastBitcast),
-        ("cast_trunc", Opcode::CastTrunc),
-        ("cast_extend", Opcode::CastExtend),
-        ("cast_inttoptr", Opcode::CastIntToPtr),
-        ("cast_ptrtoint", Opcode::CastPtrToInt),
-        ("atomic_load", Opcode::AtomicLoad),
-        ("atomic_store", Opcode::AtomicStore),
-        ("atomic_rmw", Opcode::AtomicRmw),
-        ("fence", Opcode::Fence),
-        ("volatile_load", Opcode::VolatileLoad),
-        ("volatile_store", Opcode::VolatileStore),
-        ("drop_owned", Opcode::DropOwned),
-        ("copy_value", Opcode::CopyValue),
-        ("move_value", Opcode::MoveValue),
-    ];
-    for (index, (_, candidate)) in keywords.iter().enumerate() {
-        if *candidate == opcode {
-            return u16::try_from(index).expect("bounded by the keyword table");
-        }
+    match opcode {
+        Opcode::ConstInt => 0,
+        Opcode::ConstFloat => 1,
+        Opcode::ConstBool => 2,
+        Opcode::ConstChar => 3,
+        Opcode::Load => 4,
+        Opcode::Store => 5,
+        Opcode::AllocaStack => 6,
+        Opcode::AllocaStatic => 7,
+        Opcode::Add => 8,
+        Opcode::Sub => 9,
+        Opcode::Mul => 10,
+        Opcode::Div => 11,
+        Opcode::Rem => 12,
+        Opcode::CheckedAdd => 13,
+        Opcode::CheckedSub => 14,
+        Opcode::CheckedMul => 15,
+        Opcode::CheckedDiv => 16,
+        Opcode::CheckedRem => 17,
+        Opcode::CheckedShl => 18,
+        Opcode::CheckedShr => 19,
+        Opcode::WrappingAdd => 20,
+        Opcode::WrappingSub => 21,
+        Opcode::WrappingMul => 22,
+        Opcode::WrappingShl => 23,
+        Opcode::WrappingShr => 24,
+        Opcode::BitAnd => 25,
+        Opcode::BitOr => 26,
+        Opcode::BitXor => 27,
+        Opcode::ShiftLeft => 28,
+        Opcode::ShiftRight => 29,
+        Opcode::CmpEq => 30,
+        Opcode::CmpNe => 31,
+        Opcode::CmpLt => 32,
+        Opcode::CmpLe => 33,
+        Opcode::CmpGt => 34,
+        Opcode::CmpGe => 35,
+        Opcode::LogicalAnd => 36,
+        Opcode::LogicalOr => 37,
+        Opcode::LogicalNot => 38,
+        Opcode::BitNot => 39,
+        Opcode::Neg => 40,
+        Opcode::Select => 41,
+        Opcode::Branch => 42,
+        Opcode::CondBranch => 43,
+        Opcode::Unreachable => 44,
+        Opcode::CallDirect => 45,
+        Opcode::CallIndirect => 46,
+        Opcode::CallExtern => 47,
+        Opcode::Ret => 48,
+        Opcode::CastBitcast => 49,
+        Opcode::CastTrunc => 50,
+        Opcode::CastExtend => 51,
+        Opcode::CastIntToPtr => 52,
+        Opcode::CastPtrToInt => 53,
+        Opcode::AtomicLoad => 54,
+        Opcode::AtomicStore => 55,
+        Opcode::AtomicRmw => 56,
+        Opcode::Fence => 57,
+        Opcode::VolatileLoad => 58,
+        Opcode::VolatileStore => 59,
+        Opcode::DropOwned => 60,
+        Opcode::CopyValue => 61,
+        Opcode::MoveValue => 62,
     }
-    u16::MAX
 }
 
 #[cfg(test)]

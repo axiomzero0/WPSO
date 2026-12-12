@@ -207,10 +207,20 @@ fn add_pure_definition(
             value_class.insert(result, class);
         }
         Opcode::ConstFloat => {
-            // Float constants are leaves to the initial
-            // rule library: no float rewrites exist, so
-            // the bits carry no rewrite meaning here.
-            let class = leaf_class(graph, value_class, result)?;
+            // Float constants are constant nodes like the integer
+            // ones: no float rewrites exist so no rule matches
+            // them, but the rebuild can materialize the defining
+            // instruction (a leaf here would never be re-emitted
+            // and the rebuilt module would reference an undefined
+            // value).
+            let (node, class) = graph.add_node(
+                Symbol::Const {
+                    kind,
+                    bits: instruction.const_bits,
+                },
+                &[],
+            )?;
+            node_origin.insert(node, result);
             value_class.insert(result, class);
         }
         Opcode::Neg
@@ -326,6 +336,12 @@ pub fn saturate(
     max_iterations: usize,
 ) -> SaturationStats {
     let mut stats = SaturationStats::default();
+    if max_applications == 0 {
+        // A zero budget admits no application at all; checking
+        // after applying would overshoot by one.
+        stats.outcome.applications = true;
+        return finalize(block, stats);
+    }
     for round in 0..max_iterations {
         let mut progress = false;
         // Phase 1: catalog rules.
@@ -364,6 +380,12 @@ pub fn saturate(
         }
         stats.iterations = round + 1;
         if !progress {
+            // A full node arena means the search could not extend
+            // even though it looks quiescent: rule applications and
+            // folds needing new nodes failed to build them.
+            if block.graph.node_count() >= block.graph.capacity() {
+                stats.outcome.node_capacity = true;
+            }
             return finalize(block, stats);
         }
     }
@@ -478,6 +500,14 @@ fn apply_rule_once(
         return false;
     };
     let root = block.graph.find(node.class());
+    let built = block.graph.find(built);
+    if root == built {
+        // The rule's right side already lives in this class: the
+        // union would change nothing, so this is not an application.
+        // Recording it would keep `progress` true forever, burn the
+        // iteration budget on rescans, and misreport the search.
+        return false;
+    }
     if block.graph.union(root, built).is_err() {
         return false;
     }

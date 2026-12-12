@@ -12,18 +12,22 @@
 //! terminator consumes must agree:
 //!
 //! * Pinned instructions pair one-to-one in order; each operand's
-//!   computed bits are compared.
-//! * Live-out pure values are compared through the rebuild's
-//!   old-to-new value map.
+//!   computed bits are compared, and so are the fixed fields
+//!   (branch targets, callee, constant bits, flags) - a rebuild
+//!   defect that corrupted a store offset or a branch target must
+//!   not pass.
+//! * Live-out pure values are compared at their consumers through
+//!   each side's own simulation; the rebuild's old-to-new value
+//!   map backs the optimized side's leaf fallback.
 //! * A folded `cond_branch` (rebuilt to `branch`) must have a
 //!   baseline condition that is the same constant in every round,
 //!   matching the taken edge.
 //!
 //! Leaf values are drawn from a seeded generator, masked to the
-//! value's type: bool leaves take 0 or 1, integer leaves take
-//! uniform bits, pointer-like leaves take small patterns. The same
-//! leaf values feed the baseline value id and the rebuilt value id
-//! it maps to.
+//! value's type: bool leaves take 0 or 1, scalar leaves uniform
+//! bits within their width, and composite-typed results carry 0.
+//! The same leaf values feed the baseline value id and the
+//! rebuilt value id it maps to.
 //!
 //! # Why It Works
 //!
@@ -177,7 +181,7 @@ fn simulate_block(
                 };
                 let kind = kind_of(result);
                 match instruction.opcode {
-                    Opcode::ConstInt | Opcode::ConstChar => {
+                    Opcode::ConstInt | Opcode::ConstChar | Opcode::ConstFloat => {
                         let bits = if kind.is_scalar() {
                             instruction.const_bits & mask(bit_width(kind))
                         } else {
@@ -187,9 +191,6 @@ fn simulate_block(
                     }
                     Opcode::ConstBool => {
                         values.insert(result, instruction.const_bits & 1);
-                    }
-                    Opcode::ConstFloat => {
-                        values.insert(result, instruction.const_bits);
                     }
                     Opcode::Select => {
                         if let (Some(cond), Some(t), Some(f)) =
@@ -201,12 +202,31 @@ fn simulate_block(
                         }
                     }
                     _ => {
-                        let (Some(lhs_value), Some(rhs_value)) = (instruction.lhs, instruction.rhs)
-                        else {
+                        let Some(lhs_value) = instruction.lhs else {
                             continue;
                         };
                         let a = operand(lhs_value, values);
-                        let b = operand(rhs_value, values);
+                        // Unary opcodes (neg, bit_not, logical_not, and
+                        // the casts; the evaluator declines the
+                        // casts) evaluate over their single operand,
+                        // so the value is observable instead of
+                        // falling to the zero fallback on both
+                        // sides. Anything else without its rhs is
+                        // outside the protocol.
+                        let b = match instruction.rhs {
+                            Some(rhs_value) => operand(rhs_value, values),
+                            None => match instruction.opcode {
+                                Opcode::Neg
+                                | Opcode::BitNot
+                                | Opcode::LogicalNot
+                                | Opcode::CastBitcast
+                                | Opcode::CastTrunc
+                                | Opcode::CastExtend
+                                | Opcode::CastIntToPtr
+                                | Opcode::CastPtrToInt => 0,
+                                _ => continue,
+                            },
+                        };
                         // Comparisons evaluate with the operand kind.
                         let eval_kind = if defines_bool(instruction.opcode) {
                             kind_of(lhs_value)
@@ -413,6 +433,28 @@ fn check_round(
                         ),
                     });
                 }
+            }
+            // The fixed fields compare structurally: a rebuild
+            // defect that corrupted a branch target, a callee, a
+            // store offset, or a flag must not pass the gate.
+            if (
+                left.target,
+                left.false_target,
+                left.callee_id,
+                left.const_bits,
+                left.flags,
+            ) != (
+                right.target,
+                right.false_target,
+                right.callee_id,
+                right.const_bits,
+                right.flags,
+            ) {
+                return Err(GateError::Differential {
+                    function: function_index,
+                    block: block_id,
+                    detail: format!("pinned instruction {pair} fixed fields changed"),
+                });
             }
         }
     }

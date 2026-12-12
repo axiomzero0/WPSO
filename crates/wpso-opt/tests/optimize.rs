@@ -3,6 +3,8 @@
 //! adapter, runs [`optimize`], and requires the acceptance gate to
 //! admit the result before asserting on the output.
 
+use std::collections::BTreeMap;
+
 use wpso_core::config::JobConfig;
 use wpso_opt::report::optimize;
 use wpso_tir::model::{Module, Opcode};
@@ -159,39 +161,42 @@ fn tiny_budgets_keep_the_baseline() {
 fn differential_gate_catches_a_corrupted_rewrite() {
     // Hand-craft a corrupted "optimization": the rebuilt module is
     // the baseline with one operand replaced, simulating a broken
-    // rewrite. The gate must reject it.
+    // rewrite. The corrupted module stays structurally valid, so the
+    // gate's differential check must be the one that rejects it.
     let module = parse_verified(BASELINE);
     let mut corrupted = module.clone();
-    // fn 1: wrap the subtract's right operand in a bit_and with 0,
-    // which changes the value.
+    // fn 1: subtract the operand from itself instead of the second
+    // parameter, which changes the value but keeps every value
+    // defined and every shape check passing.
     let block = &mut corrupted.functions[1].blocks[0];
-    let mut index = 0;
-    let mut replaced = false;
-    while index < block.instructions.len() {
-        let instruction = &mut block.instructions[index];
-        if instruction.opcode == Opcode::WrappingSub && !replaced {
-            let new_value = wpso_tir::model::ValueId(900);
-            // Define the zero right before the subtract.
-            let mut zero = wpso_tir::model::Instruction::new(Opcode::ConstInt);
-            zero.result = Some(new_value);
-            zero.const_bits = 0;
-            let old_rhs = instruction.rhs;
-            instruction.rhs = Some(new_value);
-            let old = block.instructions[index].clone();
-            block.instructions[index] = zero;
-            let mut fixed = old;
-            fixed.rhs = Some(new_value);
-            let _ = old_rhs;
-            block.instructions.insert(index + 1, fixed);
-            replaced = true;
+    let mut corrupted_operand = false;
+    for instruction in &mut block.instructions {
+        if instruction.opcode == Opcode::WrappingSub {
+            instruction.rhs = instruction.lhs;
+            corrupted_operand = true;
         }
-        index += 1;
     }
-    assert!(replaced);
-    corrupted.sort_tables();
-    // The corrupted module may fail structural checks first (the new
-    // value lacks a definition); both outcomes reject the corruption.
-    let _ = Verifier::new(&corrupted).verify();
+    assert!(corrupted_operand, "test setup must find the subtract");
+    assert!(
+        Verifier::new(&corrupted).verify().is_ok(),
+        "the corrupted module must stay structurally valid"
+    );
+    let value_maps: Vec<BTreeMap<wpso_tir::model::ValueId, wpso_tir::model::ValueId>> = module
+        .functions
+        .iter()
+        .map(|function| {
+            let mut map = BTreeMap::new();
+            for param in &function.params {
+                map.insert(param.value, param.value);
+            }
+            map
+        })
+        .collect();
+    let result = wpso_opt::gate::admit(&module, &corrupted, &value_maps, 16, 0x5eed);
+    assert!(
+        result.is_err(),
+        "the gate must reject a value-changing rewrite"
+    );
 }
 
 #[test]
@@ -246,4 +251,172 @@ block 5
     assert!(report.admitted, "gate: {:?}", report.gate_error);
     let verify = Verifier::new(&optimized).verify();
     assert!(verify.is_ok(), "{:?}", verify.errors);
+}
+
+#[test]
+fn float_constants_survive_the_rebuild() {
+    // A used float constant must materialize as a const_float
+    // instruction; dropping its definition would leave the rebuilt
+    // module referencing an undefined value.
+    let text = "\
+tir 1
+names 3
+1: f
+2: a
+3: one
+structs 0
+fns 1
+fn 0 name 1 params 1 -> f32 effects 0x00 export
+param v1: f32 name 2
+blocks 1
+block 0
+  v2 = const_float f32 0x000000003f800000
+  v3 = add f32 v1, v2
+  ret f32 v3
+";
+    let module = parse_verified(text);
+    let (optimized, report) = optimize(&module, &JobConfig::default());
+    assert!(report.admitted, "gate: {:?}", report.gate_error);
+    let verify = Verifier::new(&optimized).verify();
+    assert!(verify.is_ok(), "{:?}", verify.errors);
+    let printed = print_module(&optimized);
+    assert!(
+        printed.contains("const_float"),
+        "the float constant must survive: {printed}"
+    );
+}
+
+#[test]
+fn extern_function_bodies_keep_their_types() {
+    // Extern functions may carry bodies (the parser accepts their
+    // blocks and the verifier checks them); the rebuilt module must
+    // keep those instructions' value types instead of defaulting
+    // them.
+    let text = "\
+tir 1
+names 3
+1: ext
+2: main
+3: cell
+structs 0
+fns 2
+fn 0 name 1 params 0 -> unit effects 0x00 extern
+blocks 1
+block 0
+  v1 = alloca u32 size 4
+  unreachable
+fn 1 name 2 params 1 -> u32 effects 0x04 export
+param v2: u32 name 3
+blocks 3
+block 0
+  v3 = const_int u32 0
+  v4 = checked_add u32 v2, v3 aux v5
+  cond_branch v5 then b1 else b2
+block 1
+  v6 = const_int i32 1
+  v7 = call_extern unit callee 0 ( v6 )
+  unreachable
+block 2
+  ret u32 v4
+";
+    let module = parse_verified(text);
+    let baseline_kind = |module: &Module, value: u32| {
+        let ty = module
+            .values
+            .iter()
+            .find(|(v, _, _)| v.0 == value)
+            .map(|(_, ty, _)| *ty)
+            .expect("value present");
+        module.types[ty.0 as usize].kind
+    };
+    let (optimized, report) = optimize(&module, &JobConfig::default());
+    assert!(report.admitted, "gate: {:?}", report.gate_error);
+    assert_eq!(
+        baseline_kind(&optimized, 1),
+        wpso_tir::model::TypeKind::U32,
+        "the extern body's alloca keeps its u32 type"
+    );
+}
+
+#[test]
+fn composite_typed_comparisons_do_not_panic() {
+    // A comparison over composite-typed values is shape-checked only
+    // for operand agreement, so it reaches the evaluator; the job
+    // must fail closed (reject or admit) rather than panic.
+    let text = "\
+tir 1
+names 4
+1: f
+2: cell
+3: point
+4: data
+structs 1
+struct 0 name 3 size 8 align 4 repr natural fields 1
+  u32
+fns 1
+fn 0 name 1 params 1 -> bool effects 0x00 export
+param v1: usize name 4
+blocks 1
+block 0
+  v2 = load struct 0 v1 offset 0
+  v3 = load struct 0 v1 offset 0
+  v4 = cmp_eq struct 0 v2, v3
+  ret bool v4
+";
+    let module = parse_verified(text);
+    let (optimized, report) = optimize(&module, &JobConfig::default());
+    if report.admitted {
+        let verify = Verifier::new(&optimized).verify();
+        assert!(verify.is_ok(), "{:?}", verify.errors);
+    }
+}
+
+#[test]
+fn constant_folds_extract_as_constants() {
+    // The extraction must select the least-cost member: a folded
+    // constant beats the operation that computes it, and the search
+    // reports a saturated block.
+    let text = "\
+tir 1
+names 2
+1: f
+2: a
+structs 0
+fns 1
+fn 0 name 1 params 1 -> u32 effects 0x00 export
+param v1: u32 name 2
+blocks 1
+block 0
+  v2 = const_int u32 1
+  v3 = const_int u32 2
+  v4 = wrapping_add u32 v2, v3
+  ret u32 v4
+";
+    let module = parse_verified(text);
+    let (optimized, report) = optimize(&module, &JobConfig::default());
+    assert!(report.admitted, "gate: {:?}", report.gate_error);
+    let function = &optimized.functions[0];
+    let mut saw_add = false;
+    let mut folded_three = false;
+    for block in &function.blocks {
+        for instruction in &block.instructions {
+            if instruction.opcode == Opcode::WrappingAdd {
+                saw_add = true;
+            }
+            if instruction.opcode == Opcode::ConstInt && instruction.const_bits == 3 {
+                folded_three = true;
+            }
+        }
+    }
+    assert!(
+        !saw_add,
+        "the folded add must not survive: {}",
+        print_module(&optimized)
+    );
+    assert!(folded_three, "the folded constant must be emitted");
+    let stats = &report.functions[0].block_stats[0];
+    assert!(
+        stats.outcome.is_saturated(),
+        "the quiescent block must report saturation, not a budget"
+    );
 }
