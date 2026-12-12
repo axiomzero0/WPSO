@@ -94,10 +94,6 @@ pub struct Budgets {
     pub max_rule_applications_per_block: usize,
     /// Maximum e-graph rebuild iterations in one block.
     pub max_iterations_per_block: usize,
-    /// Maximum rule applications across the whole module.
-    pub max_total_rule_applications: usize,
-    /// Maximum e-nodes across the whole module.
-    pub max_total_nodes: usize,
 }
 
 impl Default for Budgets {
@@ -106,8 +102,6 @@ impl Default for Budgets {
             max_nodes_per_block: 4096,
             max_rule_applications_per_block: 8192,
             max_iterations_per_block: 16,
-            max_total_rule_applications: 1 << 20,
-            max_total_nodes: 1 << 22,
         }
     }
 }
@@ -167,18 +161,6 @@ impl JobConfig {
         if budgets.max_iterations_per_block == 0 {
             return Err(ConfigError {
                 field: "budgets.max_iterations_per_block",
-                reason: "must be nonzero".to_string(),
-            });
-        }
-        if budgets.max_total_rule_applications == 0 {
-            return Err(ConfigError {
-                field: "budgets.max_total_rule_applications",
-                reason: "must be nonzero".to_string(),
-            });
-        }
-        if budgets.max_total_nodes == 0 {
-            return Err(ConfigError {
-                field: "budgets.max_total_nodes",
                 reason: "must be nonzero".to_string(),
             });
         }

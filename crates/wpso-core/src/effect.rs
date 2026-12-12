@@ -133,13 +133,6 @@ pub const fn classify(opcode: Opcode) -> Class {
     }
 }
 
-/// Whether the opcode defines a value that joins the e-graph: pure or
-/// opaque opcodes with a result.
-#[must_use]
-pub const fn defines_graph_value(opcode: Opcode) -> bool {
-    matches!(classify(opcode), Class::Pure | Class::Opaque)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

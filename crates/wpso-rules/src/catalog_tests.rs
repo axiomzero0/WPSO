@@ -97,17 +97,30 @@ fn input_set(kind: TypeKind, variables: u8) -> Vec<Vec<u64>> {
         0 => vec![Vec::new()],
         1 => singles.into_iter().map(|v| vec![v & mask]).collect(),
         _ => {
-            // Pair every single with a boundary-partner set to keep
-            // the combinations bounded but cover every operand class
-            // against every boundary.
-            let partners = [0, 1, mask, 1 << (width - 1), (1 << (width - 1)) - 1, 2];
-            let mut tuples = Vec::new();
-            for single in singles {
-                for partner in partners {
-                    tuples.push(vec![single & mask, partner & mask]);
+            if width <= 8 {
+                // Exhaustive for 8-bit kinds: every operand pair
+                // (65,536 combinations), as the module doc promises.
+                let mut tuples = Vec::with_capacity(singles.len() * singles.len());
+                for single in &singles {
+                    for partner in &singles {
+                        tuples.push(vec![single & mask, partner & mask]);
+                    }
                 }
+                tuples
+            } else {
+                // Wider kinds pair every single with a
+                // boundary-partner set to keep the combinations
+                // bounded but cover every operand class against
+                // every boundary.
+                let partners = [0, 1, mask, 1 << (width - 1), (1 << (width - 1)) - 1, 2];
+                let mut tuples = Vec::new();
+                for single in singles {
+                    for partner in partners {
+                        tuples.push(vec![single & mask, partner & mask]);
+                    }
+                }
+                tuples
             }
-            tuples
         }
     }
 }

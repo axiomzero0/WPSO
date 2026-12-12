@@ -148,6 +148,7 @@ impl<'m> Verifier<'m> {
         for function_index in 0..self.module.functions.len() as u32 {
             self.verify_function(function_index);
         }
+        self.check_module_definitions();
         VerifyReport {
             errors: self.errors,
         }
@@ -163,7 +164,6 @@ impl<'m> Verifier<'m> {
 
     fn verify_function(&mut self, function_index: u32) {
         let function = &self.module.functions[function_index as usize];
-        self.check_definitions(function_index, function);
         for block in &function.blocks {
             for instruction in &block.instructions {
                 self.check_shape(function_index, block.id, instruction);
@@ -177,43 +177,44 @@ impl<'m> Verifier<'m> {
                 "non-extern function has no blocks".to_string(),
             );
         }
-        if !function.is_extern && !function.blocks.is_empty() {
+        // A function with blocks follows the protocols whether or not
+        // it is declared extern; extern bodies are unusual but the
+        // parser accepts them.
+        if !function.blocks.is_empty() {
             self.check_join_cells(function_index);
             self.check_dominance(function_index);
         }
     }
 
-    /// Checks that params and instruction results define each value at
-    /// most once.
-    fn check_definitions(&mut self, function_index: u32, function: &crate::model::Function) {
+    /// Checks that each value id is defined at most once across the
+    /// whole module: the values table is module-scoped, so a reuse
+    /// across functions would silently point every lookup at the
+    /// first definition.
+    fn check_module_definitions(&mut self) {
         let mut defined: BTreeSet<ValueId> = BTreeSet::new();
-        let define = |value: Option<ValueId>, defined: &mut BTreeSet<ValueId>| -> Option<ValueId> {
-            match value {
-                Some(v) if !defined.contains(&v) => {
-                    defined.insert(v);
-                    None
-                }
-                Some(v) => Some(v),
-                None => None,
-            }
-        };
-        for param in &function.params {
-            if let Some(duplicate) = define(Some(param.value), &mut defined) {
-                self.fail(
-                    function_index,
-                    None,
-                    format!("duplicate definition of v{}", duplicate.0),
-                );
-            }
-        }
-        for block in &function.blocks {
-            for value in block.instructions.iter().flat_map(|i| [i.result, i.aux]) {
-                if let Some(duplicate) = define(value, &mut defined) {
+        for (function_index, function) in self.module.functions.iter().enumerate() {
+            for param in &function.params {
+                if !defined.insert(param.value) {
                     self.fail(
-                        function_index,
-                        Some(block.id.0),
-                        format!("duplicate definition of v{}", duplicate.0),
+                        u32::try_from(function_index)
+                            .expect("bounded by the module function table"),
+                        None,
+                        format!("duplicate definition of v{}", param.value.0),
                     );
+                }
+            }
+            for block in &function.blocks {
+                for value in block.instructions.iter().flat_map(|i| [i.result, i.aux]) {
+                    if let Some(value) = value
+                        && !defined.insert(value)
+                    {
+                        self.fail(
+                            u32::try_from(function_index)
+                                .expect("bounded by the module function table"),
+                            Some(block.id.0),
+                            format!("duplicate definition of v{}", value.0),
+                        );
+                    }
                 }
             }
         }
@@ -383,6 +384,16 @@ impl<'m> Verifier<'m> {
                 function,
                 Some(block.0),
                 format!("{} requires the declared operand kind", opcode.keyword()),
+            );
+        }
+        // The operands carry the same kind as the result; the
+        // evaluator reads the result's kind, so a mismatch would run
+        // (say) float semantics over integer-typed operands.
+        if self.kind_of(instruction.lhs) != kind || self.kind_of(instruction.rhs) != kind {
+            self.fail(
+                function,
+                Some(block.0),
+                format!("{} operands must share the result's type", opcode.keyword()),
             );
         }
     }
@@ -680,6 +691,16 @@ impl<'m> Verifier<'m> {
                             function,
                             Some(block.id.0),
                             "join-cell store must use offset 0".to_string(),
+                        );
+                    }
+                    // The protocol allows exactly one result store per
+                    // block; a second would both fail the merge and
+                    // slip past the per-edge count below.
+                    if store_blocks.contains(&block.id.0) {
+                        self.fail(
+                            function,
+                            Some(block.id.0),
+                            "join-cell block carries more than one result store".to_string(),
                         );
                     }
                     store_blocks.push(block.id.0);

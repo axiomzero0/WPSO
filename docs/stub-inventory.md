@@ -19,8 +19,10 @@
 
 ## Fixed defect: folded checked sites (2026-12-12)
 
-All wpso-opt integration tests pass (62 total: 54 unit, 7
-integration, 1 block-rule oracle). The differential gate rejected
+All tests pass. Cycles 1-4 of the declared review iteration ran
+(2026-12-12): cycles 1-2 fixed seven engine and gate defects, cycles
+3-4 fixed the format and compliance defects below; the fifth cycle
+(adversarial differential harness over random modules) remains. The differential gate rejected
 rebuilt modules on blocks where a folded checked site feeds a
 cond_branch; the fix landed in three parts:
 

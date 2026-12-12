@@ -137,7 +137,7 @@ impl JobReport {
         let _ = writeln!(out, "Total rule applications: {}", self.total_applications);
         for function in &self.functions {
             let _ = writeln!(out);
-            let _ = writeln!(out, "fn {} ({}):", function.name, function.name);
+            let _ = writeln!(out, "fn {}:", function.name);
             let _ = writeln!(
                 out,
                 "  instructions: {} -> {}",
@@ -165,18 +165,3 @@ impl JobReport {
         out
     }
 
-    /// The per-rule application counts aggregated over the job, in
-    /// rule order of first application.
-    #[must_use]
-    pub fn rule_totals(&self) -> BTreeMap<String, usize> {
-        let mut totals = BTreeMap::new();
-        for function in &self.functions {
-            for stats in &function.block_stats {
-                for (rule, count) in &stats.per_rule {
-                    *totals.entry((*rule).to_string()).or_insert(0) += count;
-                }
-            }
-        }
-        totals
-    }
-}

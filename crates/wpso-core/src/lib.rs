@@ -21,7 +21,9 @@
 //! * The [`semantics`] module: the Tether 0.1 pure-operation evaluator,
 //!   covering checked arithmetic, wrapping arithmetic, bitwise and
 //!   shift operations, comparisons with the left operand's signedness,
-//!   logical operations, select, and constants.
+//!   and logical operations. (Select and the constant opcodes are
+//!   pure under the classification but carry no evaluator arm: the
+//!   gate's simulator implements their evaluation directly.)
 //! * The [`effect`] module: the pinned-versus-pure classification of
 //!   TIR opcodes and the rewrite domain of the rule library.
 //! * The [`config`] module: the job contract's budgets, objective
@@ -63,10 +65,10 @@
 //! # Testing
 //!
 //! The evaluator is exercised exhaustively over the 8-bit domains
-//! (every operand pair for every pure opcode, both signednesses), by
-//! boundary sets for wider widths, and by targeted cases for the
-//! checked-operation flag protocol. Configuration has validation
-//! tests for every rejected shape.
+//! (every operand pair for every opcode the evaluator defines, both
+//! signednesses), by boundary sets for wider widths, and by targeted
+//! cases for the float paths. Configuration has validation tests
+//! covering every rejected shape.
 //!
 //! # Limitations
 //!

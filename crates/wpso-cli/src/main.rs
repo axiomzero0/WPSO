@@ -55,6 +55,9 @@ fn run(args: &[String]) -> Result<(), RunError> {
             let Some(input) = args.get(1) else {
                 return Err(RunError::Usage(USAGE.to_string()));
             };
+            if args.len() > 2 {
+                return Err(RunError::Usage(USAGE.to_string()));
+            }
             let text = read(input)?;
             parse_and_verify(&text)?;
             println!("verified");
@@ -72,7 +75,10 @@ fn run(args: &[String]) -> Result<(), RunError> {
                         index += 2;
                     }
                     "--report" => {
-                        report_path = args.get(index + 1);
+                        let Some(path) = args.get(index + 1) else {
+                            return Err(RunError::Usage(USAGE.to_string()));
+                        };
+                        report_path = Some(path);
                         index += 2;
                     }
                     _ if input.is_none() => {

@@ -147,6 +147,9 @@ pub struct Parser<'a> {
     line_no: usize,
     module: Module,
     type_cache: BTreeMap<TirType, TypeId>,
+    /// The function currently being parsed: its return type, for
+    /// checking `ret`'s type token against the declaration.
+    current_return: Option<TypeId>,
 }
 
 impl<'a> Parser<'a> {
@@ -158,6 +161,7 @@ impl<'a> Parser<'a> {
             line_no: 0,
             module: Module::default(),
             type_cache: BTreeMap::new(),
+            current_return: None,
         }
     }
 
@@ -241,6 +245,7 @@ impl<'a> Parser<'a> {
             return Err(self.err("expected 'names <count>' section"));
         }
         let count = self.line_count(&mut cursor)?;
+        self.expect_line_end(&cursor)?;
         for _ in 0..count {
             let mut entry = self
                 .next_cursor()
@@ -275,6 +280,7 @@ impl<'a> Parser<'a> {
             return Err(self.err("expected 'structs <count>' section"));
         }
         let count = self.line_count(&mut cursor)?;
+        self.expect_line_end(&cursor)?;
         for _ in 0..count {
             self.parse_struct()?;
         }
@@ -340,6 +346,7 @@ impl<'a> Parser<'a> {
             return Err(self.err("expected 'fns <count>' section"));
         }
         let count = self.line_count(&mut cursor)?;
+        self.expect_line_end(&cursor)?;
         for function_index in 0..count {
             self.parse_function(function_index)?;
         }
@@ -351,6 +358,9 @@ impl<'a> Parser<'a> {
             .next_cursor()
             .ok_or_else(|| self.err("expected a fn record"))?;
         let parsed = self.parse_function_header(function_index, &mut header)?;
+        // The function's return type is known before its body: ret's
+        // type token is checked against it while parsing blocks.
+        self.current_return = Some(parsed.return_type);
 
         let mut blocks_header = self
             .next_cursor()
@@ -360,11 +370,13 @@ impl<'a> Parser<'a> {
         self.expect_line_end(&blocks_header)?;
 
         let mut blocks = Vec::with_capacity(block_count as usize);
-        for _ in 0..block_count {
-            blocks.push(self.parse_block(function_index)?);
+        for expected_id in 0..block_count {
+            blocks.push(self.parse_block(function_index, expected_id)?);
         }
 
-        // Record parameter definitions now that the function exists.
+        // Record parameter definitions before the body: block parsing
+        // resolves operand types through the running definition
+        // table, so the parameters must already be recorded.
         for (index, param) in parsed.params.iter().enumerate() {
             self.module.values.push((
                 param.value,
@@ -416,6 +428,11 @@ impl<'a> Parser<'a> {
         };
         let effects_mask = u32::from_str_radix(hex_digits, 16)
             .map_err(|_| self.err("effects value must be hexadecimal"))?;
+        // The spec defines effect bits 0 through 6; anything above is
+        // an unknown effect the rest of the pipeline cannot honor.
+        if effects_mask > 0x7f {
+            return Err(self.err("effects mask has undefined bits (only 0x00-0x7f are defined)"));
+        }
         let mut is_extern = false;
         let mut is_exported = false;
         while let Some(flag) = header.next_word() {
@@ -456,15 +473,20 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_block(&mut self, function_index: u32) -> Result<Block, ParseError> {
+    fn parse_block(&mut self, function_index: u32, expected_id: u32) -> Result<Block, ParseError> {
         let mut line = self
             .next_cursor()
             .ok_or_else(|| self.err("expected a block record"))?;
         self.expect_keyword(&mut line, "block")?;
         let id = self.line_u32(&mut line, "block id")?;
-        // Block ids are checked against the running count by the caller's
-        // dense-ordering rule; parse_block is called in order, so the id
-        // equals the number of blocks parsed so far.
+        // The verifier indexes blocks by id; a sparse or reordered id
+        // would either panic it or check one block's body under
+        // another's id, so ids are dense in declaration order.
+        if id != expected_id {
+            return Err(self.err(&format!(
+                "block ids must be dense in declaration order: expected {expected_id}, found {id}"
+            )));
+        }
         self.expect_line_end(&line)?;
         let mut instructions = Vec::new();
         while let Some(mut peek) = self.peek_cursor() {
@@ -579,6 +601,23 @@ impl<'a> Parser<'a> {
                 self.parse_ownership(line, &mut instruction, function, block, index)?;
             }
         }
+        // A result prefix on an opcode that defines no value would be
+        // silently dropped from the definition table; reject it here.
+        if instruction.result.is_some()
+            && matches!(
+                opcode,
+                Opcode::Branch
+                    | Opcode::CondBranch
+                    | Opcode::Unreachable
+                    | Opcode::Ret
+                    | Opcode::Store
+                    | Opcode::AtomicStore
+                    | Opcode::VolatileStore
+                    | Opcode::Fence
+            )
+        {
+            return Err(self.err(&format!("{} defines no result", opcode.keyword())));
+        }
         Ok(instruction)
     }
 
@@ -686,6 +725,13 @@ impl<'a> Parser<'a> {
             instruction.ordering = Some(self.parse_ordering(line)?);
         }
         if line.eat_word("result_store") {
+            // The flag is part of the join-cell protocol, which the
+            // verifier scans only on plain stores; accepting it on
+            // the atomic and volatile spellings would round-trip to a
+            // different module (the printer never emits it there).
+            if instruction.opcode != Opcode::Store {
+                return Err(self.err("result_store applies only to store"));
+            }
             instruction.flags.result_store = true;
         }
         self.expect_line_end(line)?;
@@ -729,6 +775,16 @@ impl<'a> Parser<'a> {
         instruction.lhs = Some(self.line_value(line, "left operand")?);
         self.expect_punct(line, ',')?;
         instruction.rhs = Some(self.line_value(line, "right operand")?);
+        // The operand type token must name the left operand's actual
+        // type when that definition is already recorded; interning a
+        // different token would leave an orphan entry the printed
+        // module drops, silently laundering the spelling.
+        if let Some(lhs) = instruction.lhs
+            && let Some(recorded) = self.value_type_so_far(lhs)
+            && recorded != operand_ty
+        {
+            return Err(self.err("binary operand type token must name the operand's type"));
+        }
         let is_checked = instruction.aux_defines_checked();
         if is_checked {
             self.expect_keyword(line, "aux")?;
@@ -818,10 +874,13 @@ impl<'a> Parser<'a> {
             }
             Opcode::Ret => {
                 if line.peek_word().is_some() {
-                    // The type token is parsed for grammar fidelity; the
-                    // value's type is authoritative in the definition
-                    // table and is checked by the verifier.
-                    let _ = self.parse_type(line)?;
+                    // The type token must name the function's declared
+                    // return type; interning a different token would
+                    // leave an orphan entry the printed module drops.
+                    let token = self.parse_type(line)?;
+                    if Some(token) != self.current_return {
+                        return Err(self.err("ret type token must name the function's return type"));
+                    }
                     let value = self.line_value(line, "return value")?;
                     instruction.args = vec![value];
                 }
@@ -1058,6 +1117,18 @@ impl<'a> Parser<'a> {
         self.module.types[id.0 as usize].kind
     }
 
+    /// The type recorded so far for a value id, if its definition has
+    /// been parsed (the current function's parameters and earlier
+    /// blocks precede any use that can verify).
+    fn value_type_so_far(&self, value: ValueId) -> Option<TypeId> {
+        self.module
+            .values
+            .iter()
+            .rev()
+            .find(|(candidate, _, _)| *candidate == value)
+            .map(|(_, ty, _)| *ty)
+    }
+
     fn define_value(
         &mut self,
         result: Option<ValueId>,
@@ -1158,6 +1229,11 @@ impl<'a> Parser<'a> {
             return Err(self.err(&format!("{what} must be v<id>")));
         };
         let id: u32 = self.parse_decimal(id_str, what)?;
+        // Value id 0 is the reserved "no value" encoding; the text
+        // form never writes it.
+        if id == 0 {
+            return Err(self.err("value id 0 is reserved"));
+        }
         Ok(ValueId(id))
     }
 

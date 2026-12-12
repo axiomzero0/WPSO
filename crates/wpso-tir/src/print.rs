@@ -261,9 +261,17 @@ fn print_typed_value_instruction(module: &Module, line: &mut String, instruction
             print_call(line, &result_type, instruction);
         }
         Opcode::CallIndirect => {
+            // A void indirect call prints the void spelling; the
+            // typed spelling without a result prefix would not
+            // reparse.
+            let call_kind = if instruction.result.is_some() {
+                result_type.as_str()
+            } else {
+                "void"
+            };
             let _ = write!(
                 line,
-                "call_indirect {result_type} fn {}",
+                "call_indirect {call_kind} fn {}",
                 value(instruction.lhs)
             );
         }
@@ -285,11 +293,20 @@ fn print_typed_value_instruction(module: &Module, line: &mut String, instruction
         | Opcode::CastIntToPtr
         | Opcode::CastPtrToInt
         | Opcode::CopyValue
-        | Opcode::MoveValue
-        | Opcode::DropOwned => {
+        | Opcode::MoveValue => {
             let _ = write!(
                 line,
                 "{} {result_type} {}",
+                instruction.opcode.keyword(),
+                value(instruction.lhs)
+            );
+        }
+        Opcode::DropOwned => {
+            // The grammar carries no type token for drop_owned; the
+            // typed spelling would not reparse.
+            let _ = write!(
+                line,
+                "{} {}",
                 instruction.opcode.keyword(),
                 value(instruction.lhs)
             );

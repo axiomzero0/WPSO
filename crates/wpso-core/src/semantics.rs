@@ -61,10 +61,12 @@ pub struct EvalOutcome {
 }
 
 /// Whether [`bit_width`] is defined for the kind. The evaluator
-/// declines composite kinds (returns `None`) instead of panicking:
-/// valid modules can carry casts and comparisons over composite
-/// operands (the structural verifier checks only operand
-/// agreement), and failing closed beats crashing the job.
+/// declines the kinds without a bit width (returns `None`) instead of
+/// panicking: valid modules can carry casts and comparisons over
+/// composite operands (the structural verifier checks only operand
+/// agreement), and failing closed beats crashing the job. The
+/// pointer-like and enum kinds do have widths and compare as raw bit
+/// patterns.
 #[must_use]
 pub fn has_bit_width(kind: TypeKind) -> bool {
     !matches!(

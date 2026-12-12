@@ -363,19 +363,6 @@ impl TypeKind {
             Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::ISize
         )
     }
-
-    /// The bit width of an integer or float kind under the LP64 layout
-    /// model, or 0 for non-scalar and pointer-like kinds handled by the
-    /// layout module.
-    #[must_use]
-    pub const fn bit_width(self) -> u32 {
-        match self {
-            Self::Bool | Self::I8 | Self::U8 => 8,
-            Self::I16 | Self::U16 => 16,
-            Self::I64 | Self::U64 | Self::F64 | Self::ISize | Self::USize => 64,
-            _ => 0,
-        }
-    }
 }
 
 /// Index of a type in the module's type table.
@@ -694,17 +681,6 @@ pub struct Function {
     pub effects_mask: u32,
     pub is_extern: bool,
     pub is_exported: bool,
-}
-
-impl Function {
-    /// The number of extern "C" declarations preceding this function in
-    /// declaration order plus one for the reserved panic callee; used to
-    /// bound `call_extern` callee ids. Caller computes it from module
-    /// order.
-    #[must_use]
-    pub fn is_extern_decl(&self) -> bool {
-        self.is_extern
-    }
 }
 
 /// A struct declaration record.

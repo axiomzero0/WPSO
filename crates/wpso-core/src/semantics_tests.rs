@@ -283,3 +283,104 @@ fn float_operations_follow_ieee() {
     assert_eq!(f64::from_bits(negated.result), -3.5);
     assert!(eval_float(Opcode::BitAnd, true, a, b).is_none());
 }
+
+#[test]
+fn every_evaluated_opcode_is_pinned_exhaustively_u8_i8() {
+    // Every opcode the evaluator defines, over every 8-bit operand
+    // pair and both signednesses, against small inline oracles: the
+    // evaluator's contract, executed exhaustively.
+    for (kind, signed) in [(TypeKind::U8, false), (TypeKind::I8, true)] {
+        let m = mask(8);
+        let (lo, hi) = if signed { (-128i64, 127i64) } else { (0, 255) };
+        for a in 0..=255u64 {
+            for b in 0..=255u64 {
+                let sa = if signed { i64::from(a as i8) } else { a as i64 };
+                let sb = if signed { i64::from(b as i8) } else { b as i64 };
+                let checked = |result: u64, flag: bool| {
+                    Some(EvalOutcome {
+                        result: result & m,
+                        flag: Some(flag),
+                    })
+                };
+                let plain = |result: u64| {
+                    Some(EvalOutcome {
+                        result: result & m,
+                        flag: None,
+                    })
+                };
+                let shr = if signed {
+                    ((sa >> b.min(7)) as u64) & m
+                } else {
+                    (a >> b.min(7)) & m
+                };
+                let shl = (a << b.min(7)) & m;
+                let division = if b == 0 {
+                    checked(0, true)
+                } else if signed && sa == -128 && sb == -1 {
+                    None
+                } else {
+                    checked((sa / sb) as u64, false)
+                };
+                let remainder = if b == 0 {
+                    checked(0, true)
+                } else if signed && sa == -128 && sb == -1 {
+                    None
+                } else {
+                    checked((sa % sb) as u64, false)
+                };
+                let cases: [(Opcode, Option<EvalOutcome>); 28] = [
+                    (
+                        Opcode::CheckedAdd,
+                        checked((sa + sb) as u64, !(lo..=hi).contains(&(sa + sb))),
+                    ),
+                    (
+                        Opcode::CheckedSub,
+                        checked((sa - sb) as u64, !(lo..=hi).contains(&(sa - sb))),
+                    ),
+                    (
+                        Opcode::CheckedMul,
+                        checked((sa * sb) as u64, !(lo..=hi).contains(&(sa * sb))),
+                    ),
+                    (Opcode::CheckedDiv, division),
+                    (Opcode::CheckedRem, remainder),
+                    (
+                        Opcode::CheckedShl,
+                        checked(if b >= 8 { a } else { shl }, b >= 8),
+                    ),
+                    (
+                        Opcode::CheckedShr,
+                        checked(if b >= 8 { a } else { shr }, b >= 8),
+                    ),
+                    (Opcode::WrappingAdd, plain(a.wrapping_add(b))),
+                    (Opcode::WrappingSub, plain(a.wrapping_sub(b))),
+                    (Opcode::WrappingMul, plain(a.wrapping_mul(b))),
+                    (Opcode::ShiftLeft, if b >= 8 { None } else { plain(shl) }),
+                    (Opcode::ShiftRight, if b >= 8 { None } else { plain(shr) }),
+                    (Opcode::WrappingShl, if b >= 8 { None } else { plain(shl) }),
+                    (Opcode::WrappingShr, if b >= 8 { None } else { plain(shr) }),
+                    (Opcode::BitAnd, plain(a & b)),
+                    (Opcode::BitOr, plain(a | b)),
+                    (Opcode::BitXor, plain(a ^ b)),
+                    (Opcode::Neg, plain(a.wrapping_neg())),
+                    (Opcode::BitNot, plain(!a)),
+                    (Opcode::CmpEq, plain(u64::from(sa == sb))),
+                    (Opcode::CmpNe, plain(u64::from(sa != sb))),
+                    (Opcode::CmpLt, plain(u64::from(sa < sb))),
+                    (Opcode::CmpLe, plain(u64::from(sa <= sb))),
+                    (Opcode::CmpGt, plain(u64::from(sa > sb))),
+                    (Opcode::CmpGe, plain(u64::from(sa >= sb))),
+                    (Opcode::LogicalAnd, plain(u64::from(a & b != 0))),
+                    (Opcode::LogicalOr, plain(u64::from(a | b != 0))),
+                    (Opcode::LogicalNot, plain(u64::from(a & 1 == 0))),
+                ];
+                for (opcode, expected) in cases {
+                    assert_eq!(
+                        eval(opcode, kind, a, b),
+                        expected,
+                        "{opcode:?} {kind:?} ({a}, {b})"
+                    );
+                }
+            }
+        }
+    }
+}
