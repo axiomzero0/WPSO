@@ -48,14 +48,14 @@ pub fn symbol_weight(symbol: &Symbol, weights: &CostWeights) -> u64 {
 pub fn opcode_weight(opcode: Opcode, weights: &CostWeights) -> u32 {
     match opcode {
         Opcode::ConstInt | Opcode::ConstChar | Opcode::ConstBool => weights.const_int,
-        Opcode::ConstFloat => weights.float_op,
+        Opcode::ConstFloat | Opcode::Add | Opcode::Sub => weights.float_op,
         Opcode::Mul | Opcode::WrappingMul => weights.int_mul,
         Opcode::Div | Opcode::Rem => weights.int_div,
-        Opcode::CheckedAdd | Opcode::CheckedSub => weights.checked_simple,
+        Opcode::CheckedAdd | Opcode::CheckedSub | Opcode::CheckedShl | Opcode::CheckedShr => {
+            weights.checked_simple
+        }
         Opcode::CheckedMul => weights.checked_mul,
         Opcode::CheckedDiv | Opcode::CheckedRem => weights.checked_div,
-        Opcode::CheckedShl | Opcode::CheckedShr => weights.checked_simple,
-        Opcode::Add | Opcode::Sub => weights.float_op,
         _ => weights.int_simple,
     }
 }
@@ -93,14 +93,15 @@ impl<'g> Extractor<'g> {
             let Some(cost) = self.node_cost(index, &mut visiting) else {
                 continue;
             };
+            let candidate = NodeId(u32::try_from(index).ok()?);
             let better = match best {
                 None => true,
                 Some((current_cost, current_node)) => {
-                    cost < current_cost || (cost == current_cost && (index as u32) < current_node.0)
+                    cost < current_cost || (cost == current_cost && candidate.0 < current_node.0)
                 }
             };
             if better {
-                best = Some((cost, NodeId(index as u32)));
+                best = Some((cost, candidate));
             }
         }
         best.map(|(_, node)| node)

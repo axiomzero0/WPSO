@@ -45,7 +45,7 @@
 use std::collections::BTreeMap;
 
 use wpso_core::semantics::{bit_width, eval, eval_float, mask};
-use wpso_tir::model::{Block, Instruction, Module, Opcode, TypeKind, ValueId};
+use wpso_tir::model::{Block, Function, Instruction, Module, Opcode, TypeKind, ValueId};
 use wpso_tir::verify::{Verifier, VerifyError};
 
 use wpso_core::effect::{Class, classify};
@@ -92,6 +92,11 @@ impl std::error::Error for GateError {}
 ///
 /// Returns the first structural or differential failure found; the
 /// caller keeps the baseline in that case.
+///
+/// # Panics
+///
+/// Panics when a function index does not fit the u32 id space; the
+/// module's own function table bounds it.
 pub fn admit(
     baseline: &Module,
     optimized: &Module,
@@ -107,13 +112,14 @@ pub fn admit(
         if function.is_extern {
             continue;
         }
+        let function_index = u32::try_from(function_index).expect("bounded by the module table");
         check_function(
             baseline,
             optimized,
-            function_index as u32,
-            &value_maps[function_index],
+            function_index,
+            &value_maps[function_index as usize],
             rounds,
-            seed ^ (u64::from(function_index as u32) << 32),
+            seed ^ (u64::from(function_index) << 32),
         )?;
     }
     Ok(())
@@ -162,8 +168,7 @@ fn simulate_block(
         let kind_of = |value: ValueId| -> TypeKind {
             module
                 .value_type(value)
-                .map(|t| module.types[t.0 as usize].kind)
-                .unwrap_or(TypeKind::U32)
+                .map_or(TypeKind::U32, |t| module.types[t.0 as usize].kind)
         };
         match classify(instruction.opcode) {
             Class::Pure => {
@@ -250,7 +255,6 @@ fn defines_bool(opcode: Opcode) -> bool {
 /// Differentially checks one function: both bodies are simulated
 /// over identical leaf values, then every block's pinned instructions
 /// and live-out values are compared pairwise.
-#[allow(clippy::too_many_arguments)]
 fn check_function(
     baseline: &Module,
     optimized: &Module,
@@ -272,22 +276,7 @@ fn check_function(
     let leaves = function_leaves(baseline, function_index);
     for round in 0..rounds {
         let mut generator = XorShift::new(seed.wrapping_add(u64::from(round)));
-        let mut assigned: BTreeMap<ValueId, u64> = BTreeMap::new();
-        for leaf in &leaves {
-            let kind = baseline
-                .value_type(*leaf)
-                .map(|t| baseline.types[t.0 as usize].kind)
-                .unwrap_or(TypeKind::U32);
-            let bits = if kind == TypeKind::Bool {
-                u64::from(generator.next() & 1 == 1)
-            } else if kind.is_scalar() {
-                generator.next() & mask(bit_width(kind))
-            } else {
-                // Unit-typed results (the panic call) carry no value.
-                0
-            };
-            assigned.insert(*leaf, bits);
-        }
+        let assigned = draw_leaf_values(baseline, &leaves, &mut generator);
         let baseline_input = |value: ValueId| -> u64 { assigned.get(&value).copied().unwrap_or(0) };
         let optimized_input = |value: ValueId| -> u64 {
             if let Some(bits) = assigned.get(&value) {
@@ -299,107 +288,185 @@ fn check_function(
         // Simulate both bodies with one shared value map per side.
         let baseline_values = simulate_function(baseline, function_index, &baseline_input);
         let optimized_values = simulate_function(optimized, function_index, &optimized_input);
+        check_round(
+            baseline_function,
+            optimized_function,
+            function_index,
+            &baseline_values,
+            &optimized_values,
+            &baseline_input,
+            &optimized_input,
+        )?;
+    }
+    Ok(())
+}
 
-        if baseline_function.blocks.len() != optimized_function.blocks.len() {
+/// Draws one round's leaf values from the generator, masked to each
+/// leaf's type: bool leaves take 0 or 1, scalar leaves uniform bits
+/// within their width, and unit-typed results carry no value.
+fn draw_leaf_values(
+    module: &Module,
+    leaves: &[ValueId],
+    generator: &mut XorShift,
+) -> BTreeMap<ValueId, u64> {
+    let mut assigned: BTreeMap<ValueId, u64> = BTreeMap::new();
+    for leaf in leaves {
+        let kind = module
+            .value_type(*leaf)
+            .map_or(TypeKind::U32, |t| module.types[t.0 as usize].kind);
+        let bits = if kind == TypeKind::Bool {
+            u64::from(generator.next() & 1 == 1)
+        } else if kind.is_scalar() {
+            generator.next() & mask(bit_width(kind))
+        } else {
+            // Unit-typed results (the panic call) carry no value.
+            0
+        };
+        assigned.insert(*leaf, bits);
+    }
+    assigned
+}
+
+/// Differentially compares one round's simulated bodies: the blocks
+/// pair one-to-one, every pinned instruction's operands agree, and a
+/// folded `cond_branch` took the edge the baseline's constant
+/// condition selects.
+fn check_round(
+    baseline_function: &Function,
+    optimized_function: &Function,
+    function_index: u32,
+    baseline_values: &BTreeMap<ValueId, u64>,
+    optimized_values: &BTreeMap<ValueId, u64>,
+    baseline_input: &dyn Fn(ValueId) -> u64,
+    optimized_input: &dyn Fn(ValueId) -> u64,
+) -> Result<(), GateError> {
+    if baseline_function.blocks.len() != optimized_function.blocks.len() {
+        return Err(GateError::Differential {
+            function: function_index,
+            block: 0,
+            detail: "block count changed".to_string(),
+        });
+    }
+    for (block_id, (baseline_block, optimized_block)) in baseline_function
+        .blocks
+        .iter()
+        .zip(optimized_function.blocks.iter())
+        .enumerate()
+    {
+        let block_id = u32::try_from(block_id).expect("bounded by the function's block table");
+        let baseline_pinned = pinned_instructions(baseline_block);
+        let optimized_pinned = pinned_instructions(optimized_block);
+        if baseline_pinned.len() != optimized_pinned.len() {
             return Err(GateError::Differential {
                 function: function_index,
-                block: 0,
-                detail: "block count changed".to_string(),
+                block: block_id,
+                detail: format!(
+                    "pinned instruction count changed: {} vs {}",
+                    baseline_pinned.len(),
+                    optimized_pinned.len()
+                ),
             });
         }
-        for (block_id, (baseline_block, optimized_block)) in baseline_function
-            .blocks
+        for (pair, (left, right)) in baseline_pinned
             .iter()
-            .zip(optimized_function.blocks.iter())
+            .zip(optimized_pinned.iter())
             .enumerate()
         {
-            let baseline_pinned: Vec<&Instruction> = baseline_block
-                .instructions
-                .iter()
-                .filter(|i| !matches!(classify(i.opcode), Class::Pure))
-                .collect();
-            let optimized_pinned: Vec<&Instruction> = optimized_block
-                .instructions
-                .iter()
-                .filter(|i| !matches!(classify(i.opcode), Class::Pure))
-                .collect();
-            if baseline_pinned.len() != optimized_pinned.len() {
+            let folded_pair = (left.opcode, right.opcode) == (Opcode::CondBranch, Opcode::Branch);
+            if left.opcode != right.opcode && !folded_pair {
                 return Err(GateError::Differential {
                     function: function_index,
-                    block: block_id as u32,
-                    detail: format!(
-                        "pinned instruction count changed: {} vs {}",
-                        baseline_pinned.len(),
-                        optimized_pinned.len()
-                    ),
+                    block: block_id,
+                    detail: format!("pinned instruction {pair} opcode changed"),
                 });
             }
-            for (pair, (left, right)) in baseline_pinned
-                .iter()
-                .zip(optimized_pinned.iter())
-                .enumerate()
-            {
-                let folded_pair =
-                    (left.opcode, right.opcode) == (Opcode::CondBranch, Opcode::Branch);
-                if left.opcode != right.opcode && !folded_pair {
+            if folded_pair {
+                check_folded_branch(
+                    left,
+                    right,
+                    baseline_values,
+                    baseline_input,
+                    function_index,
+                    block_id,
+                    pair,
+                )?;
+                continue;
+            }
+            let left_operands = operands_of(left);
+            let right_operands = operands_of(right);
+            if left_operands.len() != right_operands.len() {
+                return Err(GateError::Differential {
+                    function: function_index,
+                    block: block_id,
+                    detail: format!("pinned instruction {pair} arity changed"),
+                });
+            }
+            for (index, (a, b)) in left_operands.iter().zip(right_operands.iter()).enumerate() {
+                let left_value = resolved_value(baseline_values, baseline_input, *a);
+                let right_value = resolved_value(optimized_values, optimized_input, *b);
+                if left_value != right_value {
                     return Err(GateError::Differential {
                         function: function_index,
-                        block: block_id as u32,
-                        detail: format!("pinned instruction {pair} opcode changed"),
+                        block: block_id,
+                        detail: format!(
+                            "pinned instruction {pair} operand {index}: {left_value} vs {right_value}"
+                        ),
                     });
-                }
-                if folded_pair {
-                    let Some(condition) = left.lhs else { continue };
-                    let observed = baseline_values
-                        .get(&condition)
-                        .copied()
-                        .unwrap_or_else(|| baseline_input(condition));
-                    let expected_target = if observed & 1 == 1 {
-                        left.target
-                    } else {
-                        left.false_target
-                    };
-                    if right.target != expected_target {
-                        return Err(GateError::Differential {
-                            function: function_index,
-                            block: block_id as u32,
-                            detail: format!("folded branch took the wrong edge at pinned {pair}"),
-                        });
-                    }
-                    continue;
-                }
-                let left_operands = operands_of(left);
-                let right_operands = operands_of(right);
-                if left_operands.len() != right_operands.len() {
-                    return Err(GateError::Differential {
-                        function: function_index,
-                        block: block_id as u32,
-                        detail: format!("pinned instruction {pair} arity changed"),
-                    });
-                }
-                for (index, (a, b)) in left_operands.iter().zip(right_operands.iter()).enumerate() {
-                    let left_value = baseline_values
-                        .get(a)
-                        .copied()
-                        .unwrap_or_else(|| baseline_input(*a));
-                    let right_value = optimized_values
-                        .get(b)
-                        .copied()
-                        .unwrap_or_else(|| optimized_input(*b));
-                    if left_value != right_value {
-                        return Err(GateError::Differential {
-                            function: function_index,
-                            block: block_id as u32,
-                            detail: format!(
-                                "pinned instruction {pair} operand {index}: {left_value} vs {right_value}"
-                            ),
-                        });
-                    }
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Checks one folded `cond_branch` → `branch` pair: the baseline's
+/// simulated condition must select the edge the rebuilt `branch`
+/// took.
+fn check_folded_branch(
+    left: &Instruction,
+    right: &Instruction,
+    baseline_values: &BTreeMap<ValueId, u64>,
+    baseline_input: &dyn Fn(ValueId) -> u64,
+    function_index: u32,
+    block_id: u32,
+    pair: usize,
+) -> Result<(), GateError> {
+    let Some(condition) = left.lhs else {
+        return Ok(());
+    };
+    let observed = resolved_value(baseline_values, baseline_input, condition);
+    let expected_target = if observed & 1 == 1 {
+        left.target
+    } else {
+        left.false_target
+    };
+    if right.target != expected_target {
+        return Err(GateError::Differential {
+            function: function_index,
+            block: block_id,
+            detail: format!("folded branch took the wrong edge at pinned {pair}"),
+        });
+    }
+    Ok(())
+}
+
+/// The value `value` computed in one body's simulation: the simulated
+/// definition when present, the drawn input otherwise.
+fn resolved_value(
+    values: &BTreeMap<ValueId, u64>,
+    input: &dyn Fn(ValueId) -> u64,
+    value: ValueId,
+) -> u64 {
+    values.get(&value).copied().unwrap_or_else(|| input(value))
+}
+
+/// A block's non-pure instructions (pinned and opaque), in order.
+fn pinned_instructions(block: &Block) -> Vec<&Instruction> {
+    block
+        .instructions
+        .iter()
+        .filter(|i| !matches!(classify(i.opcode), Class::Pure))
+        .collect()
 }
 
 /// Simulates a whole function in block order over one shared value

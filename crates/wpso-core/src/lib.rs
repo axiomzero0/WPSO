@@ -57,8 +57,8 @@
 //! # Extension Points
 //!
 //! New opcodes extend [`semantics::eval`] and the effect table; new
-//! objectives extend [`config::Objective`] before any new search
-//! behavior exists.
+//! objectives extend [`config::JobConfig`] and its cost weights
+//! before any new search behavior exists.
 //!
 //! # Testing
 //!

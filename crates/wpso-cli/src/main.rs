@@ -119,7 +119,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(RunError::Usage(message)) | Err(RunError::Rejected(message)) => {
+        Err(RunError::Usage(message) | RunError::Rejected(message)) => {
             eprintln!("{message}");
             ExitCode::from(2)
         }

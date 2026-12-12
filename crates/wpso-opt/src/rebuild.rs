@@ -119,6 +119,11 @@ pub struct RebuiltFunction {
 
 /// Rebuilds one function under the job configuration. Blocks are
 /// processed in id order; parameters map to themselves.
+///
+/// # Panics
+///
+/// Panics when a module table index does not fit the u32 id space;
+/// the module's own tables bound it.
 #[must_use]
 pub fn rebuild_function(
     module: &Module,
@@ -134,12 +139,7 @@ pub fn rebuild_function(
         value_map.insert(param.value, param.value);
     }
     let mut new_types: Vec<TirType> = Vec::new();
-    let mut type_reverse: BTreeMap<TirType, TypeId> = module
-        .types
-        .iter()
-        .enumerate()
-        .map(|(index, ty)| (*ty, TypeId(index as u32)))
-        .collect();
+    let mut type_reverse = type_reverse_of(module);
     let mut definitions: BTreeMap<ValueId, TypeId> = BTreeMap::new();
     for param in &function.params {
         definitions.insert(param.value, param.ty);
@@ -159,43 +159,20 @@ pub fn rebuild_function(
             },
             config.budgets.max_nodes_per_block,
         );
-        let block_graph = match built {
-            Ok(graph) => graph,
-            Err(_) => {
-                // Budget degradation: emit the block unchanged in
-                // shape and results, with operands remapped through
-                // the function map so values other blocks
-                // redefined stay consistent, and no statistics.
-                for instruction in &block.instructions {
-                    if let Some(result) = instruction.result {
-                        value_map.insert(result, result);
-                        if let Some(ty) = module.value_type(result) {
-                            definitions.insert(result, ty);
-                        }
-                    }
-                    if let Some(aux) = instruction.aux {
-                        value_map.insert(aux, aux);
-                        if let Some(ty) = module.value_type(aux) {
-                            definitions.insert(aux, ty);
-                        }
-                    }
-                }
-                let mut instructions: Vec<Instruction> =
-                    Vec::with_capacity(block.instructions.len());
-                for instruction in &block.instructions {
-                    let mut rebuilt = instruction.clone();
-                    remap_operands_static(&value_map, &mut rebuilt);
-                    instructions.push(rebuilt);
-                }
-                new_blocks.push(Block {
-                    id: block.id,
-                    instructions,
-                });
-                report.block_stats.push(SaturationStats::default());
-                continue;
-            }
+        let Ok(mut block_graph) = built else {
+            // Budget degradation: emit the block unchanged in
+            // shape and results, with operands remapped through
+            // the function map so values other blocks
+            // redefined stay consistent, and no statistics.
+            new_blocks.push(degraded_block(
+                module,
+                block,
+                &mut value_map,
+                &mut definitions,
+            ));
+            report.block_stats.push(SaturationStats::default());
+            continue;
         };
-        let mut block_graph = block_graph;
         let stats = saturate(
             &mut block_graph,
             rules,
@@ -223,7 +200,8 @@ pub fn rebuild_function(
                 site: None,
                 checked_unwraps: 0,
                 next_id: &mut next_id,
-                base_types: module.types.len() as u32,
+                base_types: u32::try_from(module.types.len())
+                    .expect("bounded by the module type table"),
                 new_types: &mut new_types,
                 type_reverse: &mut type_reverse,
                 definitions: &mut definitions,
@@ -255,6 +233,58 @@ pub fn rebuild_function(
         definitions,
         next_id,
     }
+}
+
+/// Emits a block the budget skipped unchanged in shape and results:
+/// every definition maps to itself, and operands remap through the
+/// function-wide value map so values other blocks redefined stay
+/// consistent.
+fn degraded_block(
+    module: &Module,
+    block: &Block,
+    value_map: &mut BTreeMap<ValueId, ValueId>,
+    definitions: &mut BTreeMap<ValueId, TypeId>,
+) -> Block {
+    for instruction in &block.instructions {
+        if let Some(result) = instruction.result {
+            value_map.insert(result, result);
+            if let Some(ty) = module.value_type(result) {
+                definitions.insert(result, ty);
+            }
+        }
+        if let Some(aux) = instruction.aux {
+            value_map.insert(aux, aux);
+            if let Some(ty) = module.value_type(aux) {
+                definitions.insert(aux, ty);
+            }
+        }
+    }
+    let mut instructions: Vec<Instruction> = Vec::with_capacity(block.instructions.len());
+    for instruction in &block.instructions {
+        let mut rebuilt = instruction.clone();
+        remap_operands_static(value_map, &mut rebuilt);
+        instructions.push(rebuilt);
+    }
+    Block {
+        id: block.id,
+        instructions,
+    }
+}
+
+/// A reverse map of the module's type table, seeding the rebuild's
+/// type interning so existing entries are reused.
+fn type_reverse_of(module: &Module) -> BTreeMap<TirType, TypeId> {
+    module
+        .types
+        .iter()
+        .enumerate()
+        .map(|(index, ty)| {
+            (
+                *ty,
+                TypeId(u32::try_from(index).expect("bounded by the module type table")),
+            )
+        })
+        .collect()
 }
 
 /// The panic-protocol site of one block: the checked instruction
@@ -356,7 +386,7 @@ struct BlockRebuilder<'a> {
     branch_folds: usize,
 }
 
-impl<'a> BlockRebuilder<'a> {
+impl BlockRebuilder<'_> {
     /// Rebuilds one block: emits pinned instructions in order,
     /// materializes live-out pure values, then the terminator.
     fn run(&mut self, block: &Block) {
@@ -695,7 +725,12 @@ impl<'a> BlockRebuilder<'a> {
         if let Some(existing) = self.type_reverse.get(&ty) {
             return *existing;
         }
-        let id = TypeId(self.base_types + self.new_types.len() as u32);
+        // Only the closed set of TypeKind variants interns, so the
+        // added count stays tiny next to the module's table.
+        let id = TypeId(
+            self.base_types
+                + u32::try_from(self.new_types.len()).expect("bounded by the TypeKind variants"),
+        );
         self.new_types.push(ty);
         self.type_reverse.insert(ty, id);
         id
@@ -823,6 +858,11 @@ pub struct RebuiltModule {
 /// Rebuilds every non-extern function of the module under the job
 /// configuration and assembles the output module with a fresh
 /// definition table.
+///
+/// # Panics
+///
+/// Panics when a module table index does not fit the u32 id space;
+/// the module's own tables bound it.
 #[must_use]
 pub fn rebuild_module(module: &Module, config: &JobConfig) -> RebuiltModule {
     let rules = wpso_rules::catalog::catalog();
@@ -846,7 +886,9 @@ pub fn rebuild_module(module: &Module, config: &JobConfig) -> RebuiltModule {
             all_definitions[function_index] = definitions;
             continue;
         }
-        let rebuilt = rebuild_function(module, function_index as u32, config, &rules, next_id);
+        let function_id =
+            u32::try_from(function_index).expect("bounded by the module function table");
+        let rebuilt = rebuild_function(module, function_id, config, &rules, next_id);
         type_table.extend_from_slice(&rebuilt.new_types);
         functions.push(rebuilt.function);
         function_reports.push(rebuilt.report);
@@ -858,13 +900,15 @@ pub fn rebuild_module(module: &Module, config: &JobConfig) -> RebuiltModule {
     // Assemble the definition table from the rebuilt functions.
     let mut values: Vec<(ValueId, TypeId, ValueDef)> = Vec::new();
     for (function_index, function) in functions.iter().enumerate() {
+        let function_id =
+            u32::try_from(function_index).expect("bounded by the module function table");
         for (index, param) in function.params.iter().enumerate() {
             values.push((
                 param.value,
                 param.ty,
                 ValueDef::Param {
-                    function: function_index as u32,
-                    index: index as u32,
+                    function: function_id,
+                    index: u32::try_from(index).expect("bounded by the function's parameters"),
                 },
             ));
         }
@@ -879,9 +923,10 @@ pub fn rebuild_module(module: &Module, config: &JobConfig) -> RebuiltModule {
                         result,
                         ty,
                         ValueDef::Instr {
-                            function: function_index as u32,
+                            function: function_id,
                             block: block.id,
-                            index: index as u32,
+                            index: u32::try_from(index)
+                                .expect("bounded by the block's instructions"),
                         },
                     ));
                 }
@@ -894,9 +939,10 @@ pub fn rebuild_module(module: &Module, config: &JobConfig) -> RebuiltModule {
                         aux,
                         ty,
                         ValueDef::Aux {
-                            function: function_index as u32,
+                            function: function_id,
                             block: block.id,
-                            index: index as u32,
+                            index: u32::try_from(index)
+                                .expect("bounded by the block's instructions"),
                         },
                     ));
                 }
@@ -956,7 +1002,8 @@ fn prune_types(module: &mut Module) {
     let mut types: Vec<TirType> = Vec::new();
     for (index, is_alive) in alive.iter().enumerate() {
         if *is_alive {
-            mapping[index] = TypeId(types.len() as u32);
+            mapping[index] =
+                TypeId(u32::try_from(types.len()).expect("bounded by the module type table"));
             types.push(module.types[index]);
         }
     }

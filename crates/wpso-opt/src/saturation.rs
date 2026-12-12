@@ -125,123 +125,21 @@ pub fn build_block_graph(
     let mut value_class: BTreeMap<ValueId, ClassId> = BTreeMap::new();
     let mut node_origin: BTreeMap<NodeId, ValueId> = BTreeMap::new();
     let mut checked_flags: BTreeMap<ValueId, ClassId> = BTreeMap::new();
-    let leaf_class =
-        |graph: &mut EGraph, value_class: &mut BTreeMap<ValueId, ClassId>, value: ValueId| {
-            if let Some(class) = value_class.get(&value) {
-                return Ok(*class);
-            }
-            let (_, class) = graph.add_node(Symbol::Leaf(value), &[])?;
-            value_class.insert(value, class);
-            Ok(class)
-        };
     for instruction in instructions {
         let result = instruction.result;
         match classify(instruction.opcode) {
             Class::Pure => {
                 let Some(result) = result else { continue };
                 let kind = value_type(result).unwrap_or(TypeKind::U32);
-                match instruction.opcode {
-                    Opcode::ConstInt | Opcode::ConstChar => {
-                        let (node, class) = graph.add_node(
-                            Symbol::Const {
-                                kind,
-                                bits: instruction.const_bits,
-                            },
-                            &[],
-                        )?;
-                        node_origin.insert(node, result);
-                        value_class.insert(result, class);
-                    }
-                    Opcode::ConstBool => {
-                        let (node, class) =
-                            graph.add_node(Symbol::ConstBool(instruction.const_bits != 0), &[])?;
-                        node_origin.insert(node, result);
-                        value_class.insert(result, class);
-                    }
-                    Opcode::ConstFloat => {
-                        // Float constants are leaves to the initial
-                        // rule library: no float rewrites exist, so
-                        // the bits carry no rewrite meaning here.
-                        let class = leaf_class(&mut graph, &mut value_class, result)?;
-                        value_class.insert(result, class);
-                    }
-                    Opcode::Neg
-                    | Opcode::BitNot
-                    | Opcode::LogicalNot
-                    | Opcode::CastBitcast
-                    | Opcode::CastTrunc
-                    | Opcode::CastExtend
-                    | Opcode::CastIntToPtr
-                    | Opcode::CastPtrToInt => {
-                        let Some(operand) = instruction.lhs else {
-                            continue;
-                        };
-                        let lhs = leaf_class(&mut graph, &mut value_class, operand)?;
-                        let (node, class) = graph.add_node(
-                            Symbol::Op {
-                                opcode: instruction.opcode,
-                                flag: false,
-                                kind,
-                            },
-                            &[lhs],
-                        )?;
-                        node_origin.insert(node, result);
-                        value_class.insert(result, class);
-                    }
-                    Opcode::Select => {
-                        let (Some(cond), Some(true_value), Some(false_value)) =
-                            (instruction.lhs, instruction.rhs, instruction.select_false)
-                        else {
-                            continue;
-                        };
-                        let cond_class = leaf_class(&mut graph, &mut value_class, cond)?;
-                        let true_class = leaf_class(&mut graph, &mut value_class, true_value)?;
-                        let false_class = leaf_class(&mut graph, &mut value_class, false_value)?;
-                        let (node, class) = graph.add_node(
-                            Symbol::Op {
-                                opcode: Opcode::Select,
-                                flag: false,
-                                kind,
-                            },
-                            &[cond_class, true_class, false_class],
-                        )?;
-                        node_origin.insert(node, result);
-                        value_class.insert(result, class);
-                    }
-                    _ => {
-                        let (Some(lhs_value), Some(rhs_value)) = (instruction.lhs, instruction.rhs)
-                        else {
-                            continue;
-                        };
-                        let lhs = leaf_class(&mut graph, &mut value_class, lhs_value)?;
-                        let rhs = leaf_class(&mut graph, &mut value_class, rhs_value)?;
-                        let (node, class) = graph.add_node(
-                            Symbol::Op {
-                                opcode: instruction.opcode,
-                                flag: false,
-                                kind,
-                            },
-                            &[lhs, rhs],
-                        )?;
-                        node_origin.insert(node, result);
-                        value_class.insert(result, class);
-                        if instruction.aux_defines_checked() {
-                            let (flag_node, flag_class) = graph.add_node(
-                                Symbol::Op {
-                                    opcode: instruction.opcode,
-                                    flag: true,
-                                    kind,
-                                },
-                                &[lhs, rhs],
-                            )?;
-                            if let Some(aux) = instruction.aux {
-                                node_origin.insert(flag_node, aux);
-                                value_class.insert(aux, flag_class);
-                            }
-                            checked_flags.insert(result, flag_class);
-                        }
-                    }
-                }
+                add_pure_definition(
+                    instruction,
+                    result,
+                    kind,
+                    &mut graph,
+                    &mut value_class,
+                    &mut node_origin,
+                    &mut checked_flags,
+                )?;
             }
             Class::Opaque => {
                 // Pinned but value-producing: the result is a leaf.
@@ -259,6 +157,162 @@ pub fn build_block_graph(
         node_origin,
         checked_flags,
     })
+}
+
+/// The class of a value outside the block's pure dataflow: params,
+/// other-block definitions, and pinned results join the graph as one
+/// opaque leaf class per value.
+fn leaf_class(
+    graph: &mut EGraph,
+    value_class: &mut BTreeMap<ValueId, ClassId>,
+    value: ValueId,
+) -> Result<ClassId, wpso_core::CapacityError> {
+    if let Some(class) = value_class.get(&value) {
+        return Ok(*class);
+    }
+    let (_, class) = graph.add_node(Symbol::Leaf(value), &[])?;
+    value_class.insert(value, class);
+    Ok(class)
+}
+
+/// Adds one pure definition's e-nodes to the graph: constants become
+/// constant nodes, operand-taking definitions become operation nodes
+/// over their operand classes, and a checked definition contributes
+/// the trap-flag node plus its flag class.
+fn add_pure_definition(
+    instruction: &Instruction,
+    result: ValueId,
+    kind: TypeKind,
+    graph: &mut EGraph,
+    value_class: &mut BTreeMap<ValueId, ClassId>,
+    node_origin: &mut BTreeMap<NodeId, ValueId>,
+    checked_flags: &mut BTreeMap<ValueId, ClassId>,
+) -> Result<(), wpso_core::CapacityError> {
+    match instruction.opcode {
+        Opcode::ConstInt | Opcode::ConstChar => {
+            let (node, class) = graph.add_node(
+                Symbol::Const {
+                    kind,
+                    bits: instruction.const_bits,
+                },
+                &[],
+            )?;
+            node_origin.insert(node, result);
+            value_class.insert(result, class);
+        }
+        Opcode::ConstBool => {
+            let (node, class) =
+                graph.add_node(Symbol::ConstBool(instruction.const_bits != 0), &[])?;
+            node_origin.insert(node, result);
+            value_class.insert(result, class);
+        }
+        Opcode::ConstFloat => {
+            // Float constants are leaves to the initial
+            // rule library: no float rewrites exist, so
+            // the bits carry no rewrite meaning here.
+            let class = leaf_class(graph, value_class, result)?;
+            value_class.insert(result, class);
+        }
+        Opcode::Neg
+        | Opcode::BitNot
+        | Opcode::LogicalNot
+        | Opcode::CastBitcast
+        | Opcode::CastTrunc
+        | Opcode::CastExtend
+        | Opcode::CastIntToPtr
+        | Opcode::CastPtrToInt => {
+            let Some(operand) = instruction.lhs else {
+                return Ok(());
+            };
+            let lhs = leaf_class(graph, value_class, operand)?;
+            let (node, class) = graph.add_node(
+                Symbol::Op {
+                    opcode: instruction.opcode,
+                    flag: false,
+                    kind,
+                },
+                &[lhs],
+            )?;
+            node_origin.insert(node, result);
+            value_class.insert(result, class);
+        }
+        Opcode::Select => {
+            let (Some(cond), Some(true_value), Some(false_value)) =
+                (instruction.lhs, instruction.rhs, instruction.select_false)
+            else {
+                return Ok(());
+            };
+            let cond_class = leaf_class(graph, value_class, cond)?;
+            let true_class = leaf_class(graph, value_class, true_value)?;
+            let false_class = leaf_class(graph, value_class, false_value)?;
+            let (node, class) = graph.add_node(
+                Symbol::Op {
+                    opcode: Opcode::Select,
+                    flag: false,
+                    kind,
+                },
+                &[cond_class, true_class, false_class],
+            )?;
+            node_origin.insert(node, result);
+            value_class.insert(result, class);
+        }
+        _ => {
+            add_binary_definition(
+                instruction,
+                result,
+                kind,
+                graph,
+                value_class,
+                node_origin,
+                checked_flags,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Adds a binary pure definition and, when it is a checked
+/// operation, its trap-flag node and flag-class entry.
+fn add_binary_definition(
+    instruction: &Instruction,
+    result: ValueId,
+    kind: TypeKind,
+    graph: &mut EGraph,
+    value_class: &mut BTreeMap<ValueId, ClassId>,
+    node_origin: &mut BTreeMap<NodeId, ValueId>,
+    checked_flags: &mut BTreeMap<ValueId, ClassId>,
+) -> Result<(), wpso_core::CapacityError> {
+    let (Some(lhs_value), Some(rhs_value)) = (instruction.lhs, instruction.rhs) else {
+        return Ok(());
+    };
+    let lhs = leaf_class(graph, value_class, lhs_value)?;
+    let rhs = leaf_class(graph, value_class, rhs_value)?;
+    let (node, class) = graph.add_node(
+        Symbol::Op {
+            opcode: instruction.opcode,
+            flag: false,
+            kind,
+        },
+        &[lhs, rhs],
+    )?;
+    node_origin.insert(node, result);
+    value_class.insert(result, class);
+    if instruction.aux_defines_checked() {
+        let (flag_node, flag_class) = graph.add_node(
+            Symbol::Op {
+                opcode: instruction.opcode,
+                flag: true,
+                kind,
+            },
+            &[lhs, rhs],
+        )?;
+        if let Some(aux) = instruction.aux {
+            node_origin.insert(flag_node, aux);
+            value_class.insert(aux, flag_class);
+        }
+        checked_flags.insert(result, flag_class);
+    }
+    Ok(())
 }
 
 /// Saturates the block graph with the rule catalog under the given
@@ -300,16 +354,13 @@ pub fn saturate(
             }
         }
         // Phase 3: congruence rebuild.
-        match block.graph.rebuild(8) {
-            Ok(fixed) => {
-                if !fixed {
-                    stats.outcome.iterations = true;
-                }
+        if let Ok(fixed) = block.graph.rebuild(8) {
+            if !fixed {
+                stats.outcome.iterations = true;
             }
-            Err(_) => {
-                stats.outcome.node_capacity = true;
-                return finalize(block, stats);
-            }
+        } else {
+            stats.outcome.node_capacity = true;
+            return finalize(block, stats);
         }
         stats.iterations = round + 1;
         if !progress {

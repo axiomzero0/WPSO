@@ -217,7 +217,12 @@ impl EGraph {
     ///
     /// Returns [`CapacityError`] when the class slab is exhausted.
     pub fn new_class(&mut self) -> Result<ClassId, CapacityError> {
-        let id = ClassId(self.classes.len() as u32);
+        // Class ids are slab indices into the u32 id space; a length
+        // beyond it means the class slab outgrew its id capacity.
+        let index = u32::try_from(self.classes.len()).map_err(|_| CapacityError {
+            capacity: self.classes.capacity(),
+        })?;
+        let id = ClassId(index);
         self.classes.push(Class { parent: id })?;
         Ok(id)
     }
@@ -301,6 +306,12 @@ impl EGraph {
     ///
     /// Returns [`CapacityError`] when a slab is exhausted; nothing is
     /// written then.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the operand count does not fit `u8`; the
+    /// three-operand bound checked first guarantees this cannot
+    /// happen.
     pub fn add_node(
         &mut self,
         symbol: Symbol,
@@ -310,11 +321,13 @@ impl EGraph {
             // Symbols in this graph have at most three operands.
             return Err(CapacityError { capacity: 0 });
         }
+        // The guard above bounds the arity to three.
+        let arity = u8::try_from(children.len()).expect("at most three operands, checked above");
         let mut key_children = [ClassId(0); 3];
         for (index, child) in children.iter().enumerate() {
             key_children[index] = self.find(*child);
         }
-        let key = key_of(&symbol, &key_children, children.len() as u8);
+        let key = key_of(&symbol, &key_children, arity);
         if let Some(existing) = self.lookup_key(&key) {
             let node = self.nodes.get(existing.0 as usize);
             return Ok((existing, node.class()));
@@ -332,12 +345,14 @@ impl EGraph {
         let node = Node {
             symbol,
             children: key_children,
-            arity: children.len() as u8,
+            arity,
             class,
         };
-        let node_id = NodeId(self.nodes.len() as u32);
+        let node_id = NodeId(u32::try_from(self.nodes.len()).map_err(|_| CapacityError {
+            capacity: self.capacity,
+        })?);
         self.nodes.push(node)?;
-        self.table_insert(key, node_id)?;
+        self.table_insert(key, node_id);
         // Seed the constant analysis for constant symbols.
         let const_value = match symbol {
             Symbol::Const { bits, .. } => Some(ConstValue::Known(bits)),
@@ -358,7 +373,7 @@ impl EGraph {
         for (index, child) in children.iter().enumerate() {
             key_children[index] = self.find(*child);
         }
-        let key = key_of(symbol, &key_children, children.len() as u8);
+        let key = key_of(symbol, &key_children, u8::try_from(children.len()).ok()?);
         self.lookup_key(&key)
             .map(|node_id| (node_id, self.nodes.get(node_id.0 as usize).class()))
     }
@@ -378,8 +393,6 @@ impl EGraph {
             (Some(ConstValue::Known(a)), Some(ConstValue::Known(b))) if a == b => {
                 Some(ConstValue::Known(a))
             }
-            (Some(ConstValue::Contradiction), _) => Some(ConstValue::Contradiction),
-            (_, Some(ConstValue::Contradiction)) => Some(ConstValue::Contradiction),
             _ => Some(ConstValue::Contradiction),
         };
     }
@@ -427,21 +440,32 @@ impl EGraph {
             let node = *self.nodes.get(index);
             let key = key_of(&node.symbol, &node.children, node.arity);
             if let Some(existing) = self.lookup_key(&key)
-                && existing.0 != index as u32
+                && existing.0 as usize != index
             {
                 let existing_class = self.nodes.get(existing.0 as usize).class();
                 let _ = self.union(existing_class, node.class)?;
                 merged = true;
             }
-            self.table_insert(key, NodeId(index as u32))?;
+            self.table_insert(
+                key,
+                NodeId(u32::try_from(index).expect("add_node assigns u32 node ids")),
+            );
         }
         Ok(merged)
     }
 
     /// Visits every node in insertion order.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a node index does not fit the u32 id space; the
+    /// graph's own push sequence guarantees this cannot happen.
     pub fn for_each_node(&self, mut visit: impl FnMut(NodeId, &Node)) {
         for index in 0..self.nodes.len() {
-            visit(NodeId(index as u32), self.nodes.get(index));
+            visit(
+                NodeId(u32::try_from(index).expect("add_node assigns u32 node ids")),
+                self.nodes.get(index),
+            );
         }
     }
 
@@ -493,14 +517,13 @@ impl EGraph {
             .map(|index| self.table_values[index])
     }
 
-    fn table_insert(&mut self, key: SymbolKey, node: NodeId) -> Result<(), CapacityError> {
+    fn table_insert(&mut self, key: SymbolKey, node: NodeId) {
         let position = self
             .table_keys
             .binary_search_by(|probe| probe.cmp(&key))
             .unwrap_or_else(|position| position);
         self.table_keys.insert(position, key);
         self.table_values.insert(position, node);
-        Ok(())
     }
 
     /// The masked constant bits for a kind, used by pattern matching.
@@ -621,7 +644,7 @@ fn opcode_index(opcode: Opcode) -> u16 {
     ];
     for (index, (_, candidate)) in keywords.iter().enumerate() {
         if *candidate == opcode {
-            return index as u16;
+            return u16::try_from(index).expect("bounded by the keyword table");
         }
     }
     u16::MAX

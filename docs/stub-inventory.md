@@ -14,7 +14,7 @@
 | Heterogeneous partitioning (stage 8) | Planned |
 | Distributed/incremental (stage 9) | Planned |
 | Float and cast rewrite rules | Planned (congruence merging only) |
-| Clippy pedantic warnings | Open: 42 retained warnings, all reviewed (slab-index `as u32`/`as u8`/`as u16` casts bounded by explicit budgets, plus three functions above the 100-line guide); the 9 clippy errors that blocked `just lint` are fixed |
+| Clippy pedantic warnings | None: `cargo clippy --workspace --all-targets -- -W clippy::pedantic` is clean (the 9 errors that blocked `just lint` and the 42 retained warnings, all reviewed and fixed) |
 | 5-review iteration cycle | Not run; declared as the immediate next step |
 
 ## Fixed defect: folded checked sites (2026-12-12)
