@@ -164,4 +164,4 @@ impl JobReport {
         }
         out
     }
-
+}
