@@ -46,9 +46,9 @@ use std::collections::BTreeMap;
 
 use wpso_core::semantics::{bit_width, eval, eval_float, mask};
 use wpso_tir::model::{Block, Instruction, Module, Opcode, TypeKind, ValueId};
-use wpso_tir::verify::{VerifyError, Verifier};
+use wpso_tir::verify::{Verifier, VerifyError};
 
-use wpso_core::effect::{classify, Class};
+use wpso_core::effect::{Class, classify};
 
 /// A rejection from the acceptance gate.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -76,7 +76,10 @@ impl std::fmt::Display for GateError {
                 function,
                 block,
                 detail,
-            } => write!(f, "differential failure in fn {function} block {block}: {detail}"),
+            } => write!(
+                f,
+                "differential failure in fn {function} block {block}: {detail}"
+            ),
         }
     }
 }
@@ -123,9 +126,7 @@ struct XorShift {
 
 impl XorShift {
     fn new(seed: u64) -> Self {
-        Self {
-            state: seed | 1,
-        }
+        Self { state: seed | 1 }
     }
 
     fn next(&mut self) -> u64 {
@@ -142,12 +143,18 @@ impl XorShift {
 /// operand (leaves) and returns the computed value of every
 /// definition the block's pure dataflow can decide. Leaves keep the
 /// input's value; pure definitions are computed with the evaluator.
+///
+/// The map accumulates across the blocks of one function in block
+/// order: a pure definition an earlier block computed stays visible
+/// to later blocks, so a baseline whose cross-block pure values the
+/// rebuild replaced with equivalent leaves still simulates to the
+/// same numbers as the rebuild.
 fn simulate_block(
     module: &Module,
     block: &Block,
     input: &dyn Fn(ValueId) -> u64,
-) -> BTreeMap<ValueId, u64> {
-    let mut values: BTreeMap<ValueId, u64> = BTreeMap::new();
+    values: &mut BTreeMap<ValueId, u64>,
+) {
     let operand = |value: ValueId, values: &BTreeMap<ValueId, u64>| -> u64 {
         values.get(&value).copied().unwrap_or_else(|| input(value))
     };
@@ -160,7 +167,9 @@ fn simulate_block(
         };
         match classify(instruction.opcode) {
             Class::Pure => {
-                let Some(result) = instruction.result else { continue };
+                let Some(result) = instruction.result else {
+                    continue;
+                };
                 let kind = kind_of(result);
                 match instruction.opcode {
                     Opcode::ConstInt | Opcode::ConstChar => {
@@ -181,9 +190,9 @@ fn simulate_block(
                         if let (Some(cond), Some(t), Some(f)) =
                             (instruction.lhs, instruction.rhs, instruction.select_false)
                         {
-                            let selected =
-                                if operand(cond, &values) & 1 == 1 { t } else { f };
-                            values.insert(result, operand(selected, &values));
+                            let selected = if operand(cond, values) & 1 == 1 { t } else { f };
+                            let picked = operand(selected, values);
+                            values.insert(result, picked);
                         }
                     }
                     _ => {
@@ -191,8 +200,8 @@ fn simulate_block(
                         else {
                             continue;
                         };
-                        let a = operand(lhs_value, &values);
-                        let b = operand(rhs_value, &values);
+                        let a = operand(lhs_value, values);
+                        let b = operand(rhs_value, values);
                         // Comparisons evaluate with the operand kind.
                         let eval_kind = if defines_bool(instruction.opcode) {
                             kind_of(lhs_value)
@@ -220,7 +229,6 @@ fn simulate_block(
             }
         }
     }
-    values
 }
 
 /// Whether an opcode produces a bool result.
@@ -326,10 +334,13 @@ fn check_function(
                     ),
                 });
             }
-            for (pair, (left, right)) in
-                baseline_pinned.iter().zip(optimized_pinned.iter()).enumerate()
+            for (pair, (left, right)) in baseline_pinned
+                .iter()
+                .zip(optimized_pinned.iter())
+                .enumerate()
             {
-                let folded_pair = (left.opcode, right.opcode) == (Opcode::CondBranch, Opcode::Branch);
+                let folded_pair =
+                    (left.opcode, right.opcode) == (Opcode::CondBranch, Opcode::Branch);
                 if left.opcode != right.opcode && !folded_pair {
                     return Err(GateError::Differential {
                         function: function_index,
@@ -343,15 +354,16 @@ fn check_function(
                         .get(&condition)
                         .copied()
                         .unwrap_or_else(|| baseline_input(condition));
-                    let expected_target =
-                        if observed & 1 == 1 { left.target } else { left.false_target };
+                    let expected_target = if observed & 1 == 1 {
+                        left.target
+                    } else {
+                        left.false_target
+                    };
                     if right.target != expected_target {
                         return Err(GateError::Differential {
                             function: function_index,
                             block: block_id as u32,
-                            detail: format!(
-                                "folded branch took the wrong edge at pinned {pair}"
-                            ),
+                            detail: format!("folded branch took the wrong edge at pinned {pair}"),
                         });
                     }
                     continue;
@@ -365,9 +377,7 @@ fn check_function(
                         detail: format!("pinned instruction {pair} arity changed"),
                     });
                 }
-                for (index, (a, b)) in
-                    left_operands.iter().zip(right_operands.iter()).enumerate()
-                {
+                for (index, (a, b)) in left_operands.iter().zip(right_operands.iter()).enumerate() {
                     let left_value = baseline_values
                         .get(a)
                         .copied()
@@ -392,8 +402,10 @@ fn check_function(
     Ok(())
 }
 
-/// Simulates a whole function in block order; pure definitions are
-/// computed, pinned results and parameters take the input's value.
+/// Simulates a whole function in block order over one shared value
+/// map: pure definitions are computed and stay visible to every
+/// later block, pinned results and parameters take the input's
+/// value.
 fn simulate_function(
     module: &Module,
     function_index: u32,
@@ -402,9 +414,7 @@ fn simulate_function(
     let function = &module.functions[function_index as usize];
     let mut values: BTreeMap<ValueId, u64> = BTreeMap::new();
     for block in &function.blocks {
-        for (key, value) in simulate_block(module, block, input) {
-            values.insert(key, value);
-        }
+        simulate_block(module, block, input, &mut values);
     }
     values
 }
@@ -419,10 +429,10 @@ fn function_leaves(module: &Module, function_index: u32) -> Vec<ValueId> {
     }
     for block in &function.blocks {
         for instruction in &block.instructions {
-            if !matches!(classify(instruction.opcode), Class::Pure) {
-                if let Some(result) = instruction.result {
-                    leaves.push(result);
-                }
+            if !matches!(classify(instruction.opcode), Class::Pure)
+                && let Some(result) = instruction.result
+            {
+                leaves.push(result);
             }
         }
     }
@@ -443,70 +453,4 @@ fn operands_of(instruction: &Instruction) -> Vec<ValueId> {
     }
     operands.extend(instruction.args.iter().copied());
     operands
-}
-
-/// The values a block's pure dataflow does not define.
-fn leaf_ids(module: &Module, function_index: u32, block: &Block) -> Vec<ValueId> {
-    let mut defined: Vec<ValueId> = Vec::new();
-    for instruction in &block.instructions {
-        if matches!(classify(instruction.opcode), Class::Pure) {
-            if let Some(result) = instruction.result {
-                defined.push(result);
-            }
-            if let Some(aux) = instruction.aux {
-                defined.push(aux);
-            }
-        }
-    }
-    let mut leaves = Vec::new();
-    for instruction in &block.instructions {
-        for used in operands_of(instruction) {
-            if defined.contains(&used) {
-                continue;
-            }
-            if let Some((_, def)) = module.value_def(used) {
-                match def {
-                    wpso_tir::model::ValueDef::Param { function, .. } if function == function_index => {
-                        leaves.push(used);
-                    }
-                    wpso_tir::model::ValueDef::Param { .. } => {
-                        leaves.push(used);
-                    }
-                    _ => leaves.push(used),
-                }
-            } else {
-                leaves.push(used);
-            }
-        }
-    }
-    leaves
-}
-
-/// The pure values a baseline block defines that other blocks use.
-fn live_out_of(module: &Module, function_index: u32, block: &Block) -> Vec<ValueId> {
-    let function = &module.functions[function_index as usize];
-    let mut live = Vec::new();
-    for instruction in &block.instructions {
-        if !matches!(classify(instruction.opcode), Class::Pure) {
-            continue;
-        }
-        let Some(candidate) = instruction.result else {
-            continue;
-        };
-        let mut used_elsewhere = false;
-        for other in &function.blocks {
-            if other.id == block.id {
-                continue;
-            }
-            for other_instruction in &other.instructions {
-                if operands_of(other_instruction).contains(&candidate) {
-                    used_elsewhere = true;
-                }
-            }
-        }
-        if used_elsewhere {
-            live.push(candidate);
-        }
-    }
-    live
 }

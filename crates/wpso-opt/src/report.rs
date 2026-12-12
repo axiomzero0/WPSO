@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::rebuild::{rebuild_module, FunctionReport, RebuiltModule};
+use crate::rebuild::{FunctionReport, RebuiltModule, rebuild_module};
 use wpso_core::config::JobConfig;
 use wpso_tir::model::Module;
 
@@ -122,7 +122,15 @@ impl JobReport {
         let _ = writeln!(out, "WPSO optimization report");
         let _ = writeln!(out, "=======================");
         let _ = writeln!(out);
-        let _ = writeln!(out, "Acceptance gate: {}", if self.admitted { "admitted" } else { "rejected" });
+        let _ = writeln!(
+            out,
+            "Acceptance gate: {}",
+            if self.admitted {
+                "admitted"
+            } else {
+                "rejected"
+            }
+        );
         if let Some(error) = &self.gate_error {
             let _ = writeln!(out, "Gate failure: {error}");
         }

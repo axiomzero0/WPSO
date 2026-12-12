@@ -67,11 +67,7 @@ fn admits_and_optimizes() {
     let module = parse_verified(BASELINE);
     let config = JobConfig::default();
     let (optimized, report) = optimize(&module, &config);
-    assert!(
-        report.admitted,
-        "gate rejected: {:?}",
-        report.gate_error
-    );
+    assert!(report.admitted, "gate rejected: {:?}", report.gate_error);
     // The rebuilt module re-verifies.
     let verify = Verifier::new(&optimized).verify();
     assert!(verify.is_ok(), "{:?}", verify.errors);
@@ -247,11 +243,7 @@ block 5
 ";
     let module = parse_verified(text);
     let (optimized, report) = optimize(&module, &JobConfig::default());
-    assert!(
-        report.admitted,
-        "gate: {:?}",
-        report.gate_error
-    );
+    assert!(report.admitted, "gate: {:?}", report.gate_error);
     let verify = Verifier::new(&optimized).verify();
     assert!(verify.is_ok(), "{:?}", verify.errors);
 }

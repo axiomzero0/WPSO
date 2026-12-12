@@ -58,7 +58,7 @@
 //! merging, constant analysis, and capacity exhaustion. The
 //! saturation tests in this crate drive the engine end to end.
 
-use wpso_core::semantics::{bit_width, eval, mask, EvalOutcome};
+use wpso_core::semantics::{EvalOutcome, bit_width, eval, mask};
 use wpso_core::{BoundedArena, CapacityError};
 use wpso_tir::model::{Opcode, TypeKind, ValueId};
 
@@ -247,7 +247,12 @@ impl EGraph {
                 return current;
             }
             let grandparent = self.classes.get(parent.0 as usize).parent;
-            self.classes.set(current.0 as usize, Class { parent: grandparent });
+            self.classes.set(
+                current.0 as usize,
+                Class {
+                    parent: grandparent,
+                },
+            );
             current = grandparent;
         }
     }
@@ -267,7 +272,8 @@ impl EGraph {
             return Ok(ra);
         }
         let (root, absorbed) = if ra.0 < rb.0 { (ra, rb) } else { (rb, ra) };
-        self.classes.set(absorbed.0 as usize, Class { parent: root });
+        self.classes
+            .set(absorbed.0 as usize, Class { parent: root });
         // Merge constant analyses.
         let left = self.constant[absorbed.0 as usize];
         let right = self.constant[root.0 as usize];
@@ -420,12 +426,12 @@ impl EGraph {
         for index in 0..self.nodes.len() {
             let node = *self.nodes.get(index);
             let key = key_of(&node.symbol, &node.children, node.arity);
-            if let Some(existing) = self.lookup_key(&key) {
-                if existing.0 != index as u32 {
-                    let existing_class = self.nodes.get(existing.0 as usize).class();
-                    let _ = self.union(existing_class, node.class)?;
-                    merged = true;
-                }
+            if let Some(existing) = self.lookup_key(&key)
+                && existing.0 != index as u32
+            {
+                let existing_class = self.nodes.get(existing.0 as usize).class();
+                let _ = self.union(existing_class, node.class)?;
+                merged = true;
             }
             self.table_insert(key, NodeId(index as u32))?;
         }
@@ -456,12 +462,7 @@ impl EGraph {
     /// children's constants.
     #[must_use]
     pub fn eval_node(&self, node: &Node) -> Option<EvalOutcome> {
-        let Symbol::Op {
-            opcode,
-            flag,
-            kind,
-        } = node.symbol
-        else {
+        let Symbol::Op { opcode, flag, kind } = node.symbol else {
             return None;
         };
         let mut bits = [0u64; 2];
@@ -537,14 +538,7 @@ fn key_of(symbol: &Symbol, children: &[ClassId; 3], arity: u8) -> SymbolKey {
             flag,
             ValueId(0),
         ),
-        Symbol::Leaf(value) => (
-            SymbolKeyTag::Leaf,
-            TypeKind::Unit,
-            0,
-            0,
-            false,
-            value,
-        ),
+        Symbol::Leaf(value) => (SymbolKeyTag::Leaf, TypeKind::Unit, 0, 0, false, value),
     };
     SymbolKey {
         symbol: tag,
@@ -639,7 +633,13 @@ mod tests {
 
     fn const_node(graph: &mut EGraph, bits: u64) -> ClassId {
         graph
-            .add_node(Symbol::Const { kind: TypeKind::U8, bits }, &[])
+            .add_node(
+                Symbol::Const {
+                    kind: TypeKind::U8,
+                    bits,
+                },
+                &[],
+            )
             .expect("capacity")
             .1
     }
@@ -706,10 +706,22 @@ mod tests {
     fn capacity_exhaustion_is_reported() {
         let mut graph = EGraph::with_capacity(1);
         graph
-            .add_node(Symbol::Const { kind: TypeKind::U8, bits: 1 }, &[])
+            .add_node(
+                Symbol::Const {
+                    kind: TypeKind::U8,
+                    bits: 1,
+                },
+                &[],
+            )
             .expect("first fits");
         let error = graph
-            .add_node(Symbol::Const { kind: TypeKind::U8, bits: 2 }, &[])
+            .add_node(
+                Symbol::Const {
+                    kind: TypeKind::U8,
+                    bits: 2,
+                },
+                &[],
+            )
             .expect_err("capacity 1");
         assert_eq!(error.capacity, 1);
     }

@@ -75,7 +75,7 @@ fn run(args: &[String]) -> Result<(), RunError> {
                         report_path = args.get(index + 1);
                         index += 2;
                     }
-                    other if input.is_none() => {
+                    _ if input.is_none() => {
                         input = Some(&args[index]);
                         index += 1;
                     }
@@ -88,7 +88,9 @@ fn run(args: &[String]) -> Result<(), RunError> {
             let text = read(input)?;
             let module = parse_and_verify(&text)?;
             let config = JobConfig::default();
-            config.validate().map_err(|e| RunError::Usage(e.to_string()))?;
+            config
+                .validate()
+                .map_err(|e| RunError::Usage(e.to_string()))?;
             let (optimized, report) = optimize(&module, &config);
             let rendered = report.render();
             if let Some(path) = report_path {
@@ -102,13 +104,10 @@ fn run(args: &[String]) -> Result<(), RunError> {
                     .map_err(|e| RunError::Io(format!("{output}: {e}")))?;
                 print!("{rendered}");
                 eprintln!("candidate rejected; baseline written to {output}");
-                return Err(RunError::Rejected(
-                    report.gate_error.unwrap_or_default(),
-                ));
+                return Err(RunError::Rejected(report.gate_error.unwrap_or_default()));
             }
             let printed = print_module(&optimized);
-            std::fs::write(output, &printed)
-                .map_err(|e| RunError::Io(format!("{output}: {e}")))?;
+            std::fs::write(output, &printed).map_err(|e| RunError::Io(format!("{output}: {e}")))?;
             print!("{rendered}");
             Ok(())
         }

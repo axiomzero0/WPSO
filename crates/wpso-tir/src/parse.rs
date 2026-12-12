@@ -721,10 +721,7 @@ impl<'a> Parser<'a> {
     ) -> Result<(), ParseError> {
         // The logical opcodes operate on bool and carry no operand
         // type token; every other binary opcode does.
-        let operand_ty = if matches!(
-            instruction.opcode,
-            Opcode::LogicalAnd | Opcode::LogicalOr
-        ) {
+        let operand_ty = if matches!(instruction.opcode, Opcode::LogicalAnd | Opcode::LogicalOr) {
             self.intern_kind(TypeKind::Bool)
         } else {
             self.parse_type(line)?

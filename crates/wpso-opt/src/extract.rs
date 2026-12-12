@@ -18,8 +18,8 @@
 //! # Performance
 //!
 //! O(nodes + classes) time; the cost memo and the visiting guard are
-/// allocated once per extractor. Extraction is a cold pass after
-/// saturation.
+//! allocated once per extractor. Extraction is a cold pass after
+//! saturation.
 
 use wpso_core::config::CostWeights;
 use wpso_tir::model::{Opcode, TypeKind};

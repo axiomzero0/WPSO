@@ -40,12 +40,12 @@
 
 use std::collections::BTreeMap;
 
-use wpso_core::effect::{classify, Class};
+use wpso_core::effect::{Class, classify};
 use wpso_rules::pattern::{Pat, Proj, Rule};
 use wpso_tir::model::{Instruction, Opcode, TypeKind, ValueId};
 
-use crate::egraph::{ClassId, ConstValue, EGraph, Node, Symbol};
 use crate::BudgetOutcome;
+use crate::egraph::{ClassId, ConstValue, EGraph, Node, NodeId, Symbol};
 
 /// A block's e-graph plus the value-to-class map built with it.
 pub struct BlockGraph {
@@ -54,6 +54,17 @@ pub struct BlockGraph {
     /// The class of every value visible in the block: definitions of
     /// the block and leaves from outside it.
     pub value_class: BTreeMap<ValueId, ClassId>,
+    /// The original value id every instruction-derived node was
+    /// built from (result projections carry the result, flag
+    /// projections the aux); rule-created nodes have no entry.
+    /// The rebuild reuses these ids so a rebuilt block keeps the
+    /// numbering its input already had.
+    pub node_origin: BTreeMap<NodeId, ValueId>,
+    /// The flag class of every checked instruction, keyed by its
+    /// result value: the rebuild consults it to decide whether a
+    /// checked result projection may materialize as the unchecked
+    /// counterpart (a decided non-trap flag).
+    pub checked_flags: BTreeMap<ValueId, ClassId>,
 }
 
 /// Statistics of one block's saturation.
@@ -112,6 +123,8 @@ pub fn build_block_graph(
 ) -> Result<BlockGraph, wpso_core::CapacityError> {
     let mut graph = EGraph::with_capacity(capacity);
     let mut value_class: BTreeMap<ValueId, ClassId> = BTreeMap::new();
+    let mut node_origin: BTreeMap<NodeId, ValueId> = BTreeMap::new();
+    let mut checked_flags: BTreeMap<ValueId, ClassId> = BTreeMap::new();
     let leaf_class =
         |graph: &mut EGraph, value_class: &mut BTreeMap<ValueId, ClassId>, value: ValueId| {
             if let Some(class) = value_class.get(&value) {
@@ -129,13 +142,20 @@ pub fn build_block_graph(
                 let kind = value_type(result).unwrap_or(TypeKind::U32);
                 match instruction.opcode {
                     Opcode::ConstInt | Opcode::ConstChar => {
-                        let (_, class) =
-                            graph.add_node(Symbol::Const { kind, bits: instruction.const_bits }, &[])?;
+                        let (node, class) = graph.add_node(
+                            Symbol::Const {
+                                kind,
+                                bits: instruction.const_bits,
+                            },
+                            &[],
+                        )?;
+                        node_origin.insert(node, result);
                         value_class.insert(result, class);
                     }
                     Opcode::ConstBool => {
-                        let (_, class) = graph
-                            .add_node(Symbol::ConstBool(instruction.const_bits != 0), &[])?;
+                        let (node, class) =
+                            graph.add_node(Symbol::ConstBool(instruction.const_bits != 0), &[])?;
+                        node_origin.insert(node, result);
                         value_class.insert(result, class);
                     }
                     Opcode::ConstFloat => {
@@ -157,7 +177,7 @@ pub fn build_block_graph(
                             continue;
                         };
                         let lhs = leaf_class(&mut graph, &mut value_class, operand)?;
-                        let (_, class) = graph.add_node(
+                        let (node, class) = graph.add_node(
                             Symbol::Op {
                                 opcode: instruction.opcode,
                                 flag: false,
@@ -165,6 +185,7 @@ pub fn build_block_graph(
                             },
                             &[lhs],
                         )?;
+                        node_origin.insert(node, result);
                         value_class.insert(result, class);
                     }
                     Opcode::Select => {
@@ -175,9 +196,8 @@ pub fn build_block_graph(
                         };
                         let cond_class = leaf_class(&mut graph, &mut value_class, cond)?;
                         let true_class = leaf_class(&mut graph, &mut value_class, true_value)?;
-                        let false_class =
-                            leaf_class(&mut graph, &mut value_class, false_value)?;
-                        let (_, class) = graph.add_node(
+                        let false_class = leaf_class(&mut graph, &mut value_class, false_value)?;
+                        let (node, class) = graph.add_node(
                             Symbol::Op {
                                 opcode: Opcode::Select,
                                 flag: false,
@@ -185,6 +205,7 @@ pub fn build_block_graph(
                             },
                             &[cond_class, true_class, false_class],
                         )?;
+                        node_origin.insert(node, result);
                         value_class.insert(result, class);
                     }
                     _ => {
@@ -194,7 +215,7 @@ pub fn build_block_graph(
                         };
                         let lhs = leaf_class(&mut graph, &mut value_class, lhs_value)?;
                         let rhs = leaf_class(&mut graph, &mut value_class, rhs_value)?;
-                        let (_, class) = graph.add_node(
+                        let (node, class) = graph.add_node(
                             Symbol::Op {
                                 opcode: instruction.opcode,
                                 flag: false,
@@ -202,9 +223,10 @@ pub fn build_block_graph(
                             },
                             &[lhs, rhs],
                         )?;
+                        node_origin.insert(node, result);
                         value_class.insert(result, class);
                         if instruction.aux_defines_checked() {
-                            let (_, flag_class) = graph.add_node(
+                            let (flag_node, flag_class) = graph.add_node(
                                 Symbol::Op {
                                     opcode: instruction.opcode,
                                     flag: true,
@@ -213,8 +235,10 @@ pub fn build_block_graph(
                                 &[lhs, rhs],
                             )?;
                             if let Some(aux) = instruction.aux {
+                                node_origin.insert(flag_node, aux);
                                 value_class.insert(aux, flag_class);
                             }
+                            checked_flags.insert(result, flag_class);
                         }
                     }
                 }
@@ -229,7 +253,12 @@ pub fn build_block_graph(
             Class::Pinned => {}
         }
     }
-    Ok(BlockGraph { graph, value_class })
+    Ok(BlockGraph {
+        graph,
+        value_class,
+        node_origin,
+        checked_flags,
+    })
 }
 
 /// Saturates the block graph with the rule catalog under the given
@@ -330,9 +359,13 @@ fn fold_constants(block: &mut BlockGraph, stats: &mut SaturationStats) -> bool {
             (*kind, outcome.result)
         };
         let _ = opcode;
-        let added = block
-            .graph
-            .add_node(Symbol::Const { kind: const_kind, bits }, &[]);
+        let added = block.graph.add_node(
+            Symbol::Const {
+                kind: const_kind,
+                bits,
+            },
+            &[],
+        );
         if let Ok((_, const_class)) = added {
             let _ = block.graph.union(class, const_class);
             block.graph.note_constant(class, bits);
@@ -431,8 +464,7 @@ fn match_operand(
                 if matched || block.graph.canonical(candidate.class()) != class {
                     return;
                 }
-                matched =
-                    subpattern_matches(block, pattern, candidate, kind, bindings);
+                matched = subpattern_matches(block, pattern, candidate, kind, bindings);
             });
             matched
         }

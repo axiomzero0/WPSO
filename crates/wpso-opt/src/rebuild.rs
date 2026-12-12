@@ -26,8 +26,26 @@
 //!    condition when it is still live out.
 //!
 //! Checked operations materialize as one instruction defining both
-//! the wrapped result and the trap flag; when both projections
-//! extract to the same checked node, they share the one instruction.
+//! the wrapped result and the trap flag, and the panic protocol
+//! constrains where: the flag's only legitimate consumer is the
+//! block terminator's `cond_branch`, and the verifier requires the
+//! checked site to sit immediately before it. The rebuild honors
+//! this by emitting a block's checked site exactly once, at the
+//! terminator: the flag projection materializes the site there, and
+//! the result projection either resolves to that same site's result
+//! or, when the trap flag is a decided non-trap constant (the site
+//! folded away), materializes as the unchecked counterpart opcode
+//! (the block-level verified rule `checked.result_unchecked`). A
+//! result projection that cannot resolve either way fails its
+//! materialization, the rebuilt module fails the gate, and the
+//! baseline is kept.
+//!
+//! Rebuilt instructions reuse the original value ids of the
+//! instructions they materialize (pinned results keep theirs, an
+//! extracted e-node carries the id of the instruction it was built
+//! from, and only rule-created shapes take fresh ids), so a rebuilt
+//! block keeps the numbering its input already had and a second
+//! pass over an optimized module is stable.
 //!
 //! # Why It Works
 //!
@@ -60,7 +78,7 @@ use wpso_tir::model::{
 
 use crate::egraph::{ClassId, ConstValue, EGraph, Node, NodeId, Symbol};
 use crate::extract::Extractor;
-use crate::saturation::{build_block_graph, saturate, SaturationStats};
+use crate::saturation::{SaturationStats, build_block_graph, saturate};
 
 /// Statistics of one rebuilt function.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -69,11 +87,15 @@ pub struct FunctionReport {
     pub block_stats: Vec<SaturationStats>,
     /// Branch folds applied (`control.cond_branch_constant`).
     pub branch_folds: usize,
+    /// Checked result projections materialized as their unchecked
+    /// counterparts (`checked.result_unchecked`).
+    pub checked_unwraps: usize,
 }
 
 /// The block-level verified rules applied by the rebuild; the
 /// acceptance gate admits these names in addition to the catalog.
-pub const BLOCK_LEVEL_RULES: [&str; 1] = ["control.cond_branch_constant"];
+pub const BLOCK_LEVEL_RULES: [&str; 2] =
+    ["control.cond_branch_constant", "checked.result_unchecked"];
 
 /// One rebuilt function: the new body plus the old-to-new value map
 /// and the type/definition tables the module assembly needs.
@@ -106,9 +128,7 @@ pub fn rebuild_function(
     id_start: u32,
 ) -> RebuiltFunction {
     let function = &module.functions[function_index as usize];
-    let mut next_id = id_start.max(
-        module.values.last().map_or(1, |(v, _, _)| v.0 + 1).max(1),
-    );
+    let mut next_id = id_start.max(module.values.last().map_or(1, |(v, _, _)| v.0 + 1).max(1));
     let mut value_map: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     for param in &function.params {
         value_map.insert(param.value, param.value);
@@ -142,8 +162,10 @@ pub fn rebuild_function(
         let block_graph = match built {
             Ok(graph) => graph,
             Err(_) => {
-                // Budget degradation: emit the block unchanged with
-                // identity mappings and no statistics.
+                // Budget degradation: emit the block unchanged in
+                // shape and results, with operands remapped through
+                // the function map so values other blocks
+                // redefined stay consistent, and no statistics.
                 for instruction in &block.instructions {
                     if let Some(result) = instruction.result {
                         value_map.insert(result, result);
@@ -151,10 +173,23 @@ pub fn rebuild_function(
                             definitions.insert(result, ty);
                         }
                     }
+                    if let Some(aux) = instruction.aux {
+                        value_map.insert(aux, aux);
+                        if let Some(ty) = module.value_type(aux) {
+                            definitions.insert(aux, ty);
+                        }
+                    }
+                }
+                let mut instructions: Vec<Instruction> =
+                    Vec::with_capacity(block.instructions.len());
+                for instruction in &block.instructions {
+                    let mut rebuilt = instruction.clone();
+                    remap_operands_static(&value_map, &mut rebuilt);
+                    instructions.push(rebuilt);
                 }
                 new_blocks.push(Block {
                     id: block.id,
-                    instructions: block.instructions.clone(),
+                    instructions,
                 });
                 report.block_stats.push(SaturationStats::default());
                 continue;
@@ -175,6 +210,8 @@ pub fn rebuild_function(
                 module,
                 graph: &block_graph.graph,
                 value_class: &block_graph.value_class,
+                node_origin: &block_graph.node_origin,
+                checked_flags: &block_graph.checked_flags,
                 pure_defs: &pure_defs,
                 live_out: &live_out[block.id.0 as usize],
                 value_map: &mut value_map,
@@ -182,6 +219,9 @@ pub fn rebuild_function(
                 extractor: Extractor::new(&block_graph.graph, config.weights.clone()),
                 materialized: BTreeMap::new(),
                 node_results: BTreeMap::new(),
+                checked_results: BTreeMap::new(),
+                site: None,
+                checked_unwraps: 0,
                 next_id: &mut next_id,
                 base_types: module.types.len() as u32,
                 new_types: &mut new_types,
@@ -191,6 +231,7 @@ pub fn rebuild_function(
             };
             rebuilder.run(block);
             report.branch_folds += rebuilder.branch_folds;
+            report.checked_unwraps += rebuilder.checked_unwraps;
         }
         new_blocks.push(Block {
             id: block.id,
@@ -216,11 +257,82 @@ pub fn rebuild_function(
     }
 }
 
+/// The panic-protocol site of one block: the checked instruction
+/// whose aux flag the terminator's `cond_branch` consumes.
+struct CheckedSite {
+    /// The original result value of the checked instruction.
+    result: ValueId,
+    /// The original trap-flag value the terminator consumes.
+    flag: ValueId,
+}
+
+/// Finds a block's checked site: the protocol guarantees the
+/// checked instruction sits immediately before the terminator
+/// `cond_branch` that consumes its aux flag.
+fn checked_site_of(block: &Block) -> Option<CheckedSite> {
+    let body_len = block.instructions.len().checked_sub(1)?;
+    if body_len == 0 {
+        return None;
+    }
+    let site = &block.instructions[body_len - 1];
+    let terminator = block.instructions.last()?;
+    if terminator.opcode != Opcode::CondBranch {
+        return None;
+    }
+    let condition = terminator.lhs?;
+    if !site.aux_defines_checked() || site.aux != Some(condition) {
+        return None;
+    }
+    Some(CheckedSite {
+        result: site.result?,
+        flag: condition,
+    })
+}
+
+/// The value-equal unchecked counterpart of a checked opcode: the
+/// evaluator defines the checked result as the wrapped arithmetic
+/// result and the trap as the flag, so whenever the flag is a
+/// decided non-trap constant the result projection equals this
+/// opcode's result (block rule `checked.result_unchecked`).
+/// Checked div and rem have no counterpart: TIR's plain div and rem
+/// are the trapping forms (the evaluator declines to evaluate them),
+/// so their result projections fail closed instead.
+fn unchecked_of(opcode: Opcode) -> Option<Opcode> {
+    match opcode {
+        Opcode::CheckedAdd => Some(Opcode::WrappingAdd),
+        Opcode::CheckedSub => Some(Opcode::WrappingSub),
+        Opcode::CheckedMul => Some(Opcode::WrappingMul),
+        Opcode::CheckedShl => Some(Opcode::WrappingShl),
+        Opcode::CheckedShr => Some(Opcode::WrappingShr),
+        _ => None,
+    }
+}
+
+/// Remaps an instruction's operands through a value map with
+/// identity fallback; used by the budget-degradation path, which
+/// keeps a block's original shape and results.
+fn remap_operands_static(value_map: &BTreeMap<ValueId, ValueId>, instruction: &mut Instruction) {
+    if let Some(value) = instruction.lhs {
+        instruction.lhs = value_map.get(&value).copied().or(Some(value));
+    }
+    if let Some(value) = instruction.rhs {
+        instruction.rhs = value_map.get(&value).copied().or(Some(value));
+    }
+    if let Some(value) = instruction.select_false {
+        instruction.select_false = value_map.get(&value).copied().or(Some(value));
+    }
+    for arg in &mut instruction.args {
+        *arg = value_map.get(arg).copied().unwrap_or(*arg);
+    }
+}
+
 /// The per-block rebuild state machine.
 struct BlockRebuilder<'a> {
     module: &'a Module,
     graph: &'a EGraph,
     value_class: &'a BTreeMap<ValueId, ClassId>,
+    node_origin: &'a BTreeMap<NodeId, ValueId>,
+    checked_flags: &'a BTreeMap<ValueId, ClassId>,
     pure_defs: &'a BTreeSet<ValueId>,
     live_out: &'a BTreeSet<ValueId>,
     value_map: &'a mut BTreeMap<ValueId, ValueId>,
@@ -228,6 +340,14 @@ struct BlockRebuilder<'a> {
     extractor: Extractor<'a>,
     materialized: BTreeMap<ClassId, ValueId>,
     node_results: BTreeMap<NodeId, (ValueId, Option<ValueId>)>,
+    /// Emitted checked sites: aux value id to result value id.
+    checked_results: BTreeMap<ValueId, ValueId>,
+    /// This block's panic-protocol site, if its terminator
+    /// consumes a checked flag.
+    site: Option<CheckedSite>,
+    /// Checked result projections materialized as unchecked
+    /// counterparts this block.
+    checked_unwraps: usize,
     next_id: &'a mut u32,
     base_types: u32,
     new_types: &'a mut Vec<TirType>,
@@ -242,6 +362,18 @@ impl<'a> BlockRebuilder<'a> {
     fn run(&mut self, block: &Block) {
         let has_terminator = !block.instructions.is_empty();
         let body_len = block.instructions.len().saturating_sub(1);
+        self.site = checked_site_of(block);
+        // A site whose flag class carries a decided constant folds
+        // the terminator away (see `emit_terminator`), so the site
+        // is not emitted and its result materializes like any other
+        // pure value; a surviving site's projections are emitted at
+        // the terminator instead.
+        let site_folds = self.site.as_ref().is_some_and(|site| {
+            self.value_class
+                .get(&site.flag)
+                .and_then(|class| self.graph.class_constant(self.graph.canonical(*class)))
+                .is_some_and(|value| matches!(value, ConstValue::Known(_)))
+        });
         for instruction in &block.instructions[..body_len] {
             match classify(instruction.opcode) {
                 Class::Pure => {}
@@ -250,26 +382,33 @@ impl<'a> BlockRebuilder<'a> {
         }
         // Live-out pure values, ascending original id.
         for value in self.live_out.iter().copied().collect::<Vec<_>>() {
-            if self.pure_defs.contains(&value) {
-                self.remap(Some(value));
+            if !self.pure_defs.contains(&value) {
+                continue;
             }
+            if !site_folds
+                && self
+                    .site
+                    .as_ref()
+                    .is_some_and(|site| value == site.result || value == site.flag)
+            {
+                continue;
+            }
+            self.remap(Some(value));
         }
         if has_terminator {
             self.emit_terminator(&block.instructions[body_len]);
         }
     }
 
-    /// Emits one pinned or opaque instruction with remapped operands
-    /// and a fresh result id.
+    /// Emits one pinned or opaque instruction with remapped
+    /// operands; the result keeps its original value id, so pinned
+    /// positions stay stable across runs.
     fn emit_pinned(&mut self, instruction: &Instruction) {
         let mut rebuilt = instruction.clone();
         if let Some(result) = instruction.result {
-            let new_id = ValueId(*self.next_id);
-            *self.next_id += 1;
-            rebuilt.result = Some(new_id);
             let ty = module_type_of(self.module, result);
-            self.definitions.insert(new_id, ty);
-            self.value_map.insert(result, new_id);
+            self.definitions.insert(result, ty);
+            self.value_map.insert(result, result);
         }
         self.remap_operands(&mut rebuilt);
         self.instructions.push(rebuilt);
@@ -278,31 +417,41 @@ impl<'a> BlockRebuilder<'a> {
     /// Emits the terminator, folding a constant-condition
     /// `cond_branch` to the taken edge.
     fn emit_terminator(&mut self, terminator: &Instruction) {
-        if terminator.opcode == Opcode::CondBranch {
-            if let Some(condition) = terminator.lhs {
-                let constant = self
-                    .value_class
-                    .get(&condition)
-                    .and_then(|class| self.graph.class_constant(self.graph.canonical(*class)));
-                if let Some(ConstValue::Known(bits)) = constant {
-                    if self.live_out.contains(&condition) {
-                        self.remap(Some(condition));
-                    }
-                    let taken = if bits & 1 == 1 {
-                        terminator.target
-                    } else {
-                        terminator.false_target
-                    };
-                    let mut folded = Instruction::new(Opcode::Branch);
-                    folded.target = taken;
-                    self.instructions.push(folded);
-                    self.branch_folds += 1;
-                    return;
+        if terminator.opcode == Opcode::CondBranch
+            && let Some(condition) = terminator.lhs
+        {
+            let constant = self
+                .value_class
+                .get(&condition)
+                .and_then(|class| self.graph.class_constant(self.graph.canonical(*class)));
+            if let Some(ConstValue::Known(bits)) = constant {
+                if self.live_out.contains(&condition) {
+                    self.remap(Some(condition));
                 }
+                let taken = if bits & 1 == 1 {
+                    terminator.target
+                } else {
+                    terminator.false_target
+                };
+                let mut folded = Instruction::new(Opcode::Branch);
+                folded.target = taken;
+                self.instructions.push(folded);
+                self.branch_folds += 1;
+                return;
             }
         }
         let mut rebuilt = terminator.clone();
         self.remap_operands(&mut rebuilt);
+        // A surviving checked site defines its result at the site
+        // instruction the condition remap just emitted; record the
+        // original result's mapping through the site's aux.
+        let site_result = self.site.as_ref().map(|site| site.result);
+        if let (Some(old_result), Some(new_aux)) = (site_result, rebuilt.lhs)
+            && let Some(new_result) = self.checked_results.get(&new_aux)
+        {
+            let new_result = *new_result;
+            self.value_map.insert(old_result, new_result);
+        }
         self.instructions.push(rebuilt);
     }
 
@@ -310,13 +459,12 @@ impl<'a> BlockRebuilder<'a> {
     /// on demand, maps everything else through the function map.
     fn remap(&mut self, value: Option<ValueId>) -> Option<ValueId> {
         let value = value?;
-        if self.pure_defs.contains(&value) {
-            if let Some(class) = self.value_class.get(&value).copied() {
-                if let Some(new) = self.materialize_class(class) {
-                    self.value_map.insert(value, new);
-                    return Some(new);
-                }
-            }
+        if self.pure_defs.contains(&value)
+            && let Some(class) = self.value_class.get(&value).copied()
+            && let Some(new) = self.materialize_class(class)
+        {
+            self.value_map.insert(value, new);
+            return Some(new);
         }
         self.value_map.get(&value).copied().or(Some(value))
     }
@@ -341,6 +489,15 @@ impl<'a> BlockRebuilder<'a> {
     /// chosen node's own: a class holding the trap-flag projection of
     /// a checked operation (an aux class) materializes its flag value,
     /// which is what its consumers observe.
+    ///
+    /// A checked result projection never emits a checked
+    /// instruction: the panic protocol seats the site at the block
+    /// terminator, so the result resolves either to the emitted
+    /// site's result (through the value map) or, when the trap flag
+    /// is a decided non-trap constant and the site folded,
+    /// materializes as the unchecked counterpart opcode (the
+    /// block-level rule `checked.result_unchecked`). Any other
+    /// case fails the materialization, which fails the gate closed.
     fn materialize_class(&mut self, class: ClassId) -> Option<ValueId> {
         let class = self.graph.canonical(class);
         if let Some(existing) = self.materialized.get(&class) {
@@ -348,6 +505,25 @@ impl<'a> BlockRebuilder<'a> {
         }
         let node_index = self.extractor.best_node(class)?;
         let node = self.graph.node(node_index.0 as usize);
+        if let Symbol::Op {
+            opcode,
+            flag: false,
+            ..
+        } = node.symbol()
+            && is_checked_opcode(*opcode)
+        {
+            let origin = self.node_origin.get(&node_index).copied();
+            let never_traps = origin
+                .and_then(|result_value| self.checked_flags.get(&result_value).copied())
+                .and_then(|flag_class| self.graph.class_constant(self.graph.canonical(flag_class)))
+                .is_some_and(|value| matches!(value, ConstValue::Known(0)));
+            if !never_traps {
+                return None;
+            }
+            let result = self.materialize_unchecked(node_index, &node)?;
+            self.materialized.insert(class, result);
+            return Some(result);
+        }
         let want_flag = matches!(node.symbol(), Symbol::Op { flag: true, .. });
         let result = self.materialize_node(node_index, &node, want_flag)?;
         self.materialized.insert(class, result);
@@ -364,14 +540,22 @@ impl<'a> BlockRebuilder<'a> {
             Symbol::Leaf(value) => self.value_map.get(&value).copied().or(Some(value)),
             Symbol::Const { kind, bits } => {
                 let ty = self.intern_kind(kind);
-                let instruction = const_instruction(kind, bits);
-                Some(self.emit(instruction, ty))
+                let mut instruction = const_instruction(kind, bits);
+                let result = self.origin_id(node_index);
+                instruction.result = Some(result);
+                self.instructions.push(instruction);
+                self.definitions.insert(result, ty);
+                Some(result)
             }
             Symbol::ConstBool(value) => {
                 let ty = self.intern_kind(TypeKind::Bool);
                 let mut instruction = Instruction::new(Opcode::ConstBool);
                 instruction.const_bits = u64::from(value);
-                Some(self.emit(instruction, ty))
+                let result = self.origin_id(node_index);
+                instruction.result = Some(result);
+                self.instructions.push(instruction);
+                self.definitions.insert(result, ty);
+                Some(result)
             }
             Symbol::Op {
                 opcode,
@@ -389,8 +573,25 @@ impl<'a> BlockRebuilder<'a> {
                     kind
                 };
                 let ty = self.intern_kind(result_kind);
-                let result = ValueId(*self.next_id);
-                *self.next_id += 1;
+                // The emitted result keeps the original value id when
+                // the node came from an instruction; a checked node's
+                // id is the flag projection's origin, so a surviving
+                // site's result takes the site's original result id
+                // instead and everything else takes a fresh one.
+                let result = if is_checked_opcode(opcode) {
+                    match self.site.as_ref() {
+                        Some(site) if self.node_origin.get(&node_index) == Some(&site.flag) => {
+                            site.result
+                        }
+                        _ => {
+                            let fresh = ValueId(*self.next_id);
+                            *self.next_id += 1;
+                            fresh
+                        }
+                    }
+                } else {
+                    self.origin_id(node_index)
+                };
                 let mut instruction = Instruction::new(opcode);
                 instruction.result = Some(result);
                 match children.len() {
@@ -407,10 +608,10 @@ impl<'a> BlockRebuilder<'a> {
                 }
                 let mut flag_value = None;
                 if is_checked_opcode(opcode) {
-                    let aux = ValueId(*self.next_id);
-                    *self.next_id += 1;
+                    let aux = self.origin_id(node_index);
                     instruction.aux = Some(aux);
                     flag_value = Some(aux);
+                    self.checked_results.insert(aux, result);
                 }
                 let _ = op_flag;
                 let instruction = instruction;
@@ -421,24 +622,66 @@ impl<'a> BlockRebuilder<'a> {
                     self.definitions.insert(aux, bool_ty);
                 }
                 self.node_results.insert(node_index, (result, flag_value));
-                if flag {
-                    flag_value
-                } else {
-                    Some(result)
-                }
+                if flag { flag_value } else { Some(result) }
             }
         }
     }
 
-    /// Emits one instruction, assigning its result value id and
-    /// recording the definition's type.
-    fn emit(&mut self, mut instruction: Instruction, ty: TypeId) -> ValueId {
-        let result = ValueId(*self.next_id);
-        *self.next_id += 1;
+    /// Materializes a checked result projection as its unchecked
+    /// counterpart (the block-level rule
+    /// `checked.result_unchecked`): with the trap flag a decided
+    /// non-trap constant, the checked result equals the wrapped
+    /// arithmetic result by the evaluator's definition. The
+    /// emission keeps the projection's original value id when it
+    /// has one.
+    fn materialize_unchecked(&mut self, node_index: NodeId, node: &Node) -> Option<ValueId> {
+        let Symbol::Op { opcode, kind, .. } = node.symbol() else {
+            return None;
+        };
+        let unchecked = unchecked_of(*opcode)?;
+        let mut children: Vec<ValueId> = Vec::with_capacity(node.children().len());
+        for child in node.children() {
+            let child_class = self.graph.canonical(*child);
+            children.push(self.materialize_class(child_class)?);
+        }
+        let result_kind = if defines_bool_result(unchecked) {
+            TypeKind::Bool
+        } else {
+            *kind
+        };
+        let ty = self.intern_kind(result_kind);
+        let result = self.origin_id(node_index);
+        let mut instruction = Instruction::new(unchecked);
         instruction.result = Some(result);
+        match children.len() {
+            1 => instruction.lhs = Some(children[0]),
+            2 => {
+                instruction.lhs = Some(children[0]);
+                instruction.rhs = Some(children[1]);
+            }
+            _ => {
+                instruction.lhs = Some(children[0]);
+                instruction.rhs = Some(children[1]);
+                instruction.select_false = Some(children[2]);
+            }
+        }
         self.instructions.push(instruction);
         self.definitions.insert(result, ty);
-        result
+        self.node_results.insert(node_index, (result, None));
+        self.checked_unwraps += 1;
+        Some(result)
+    }
+
+    /// The value id an emitted node's result takes: the original id
+    /// when the node was built from an instruction, a fresh id
+    /// otherwise.
+    fn origin_id(&mut self, node_index: NodeId) -> ValueId {
+        if let Some(origin) = self.node_origin.get(&node_index) {
+            return *origin;
+        }
+        let fresh = ValueId(*self.next_id);
+        *self.next_id += 1;
+        fresh
     }
 
     /// Interns a scalar kind into the rebuild's type table.
@@ -459,7 +702,7 @@ impl<'a> BlockRebuilder<'a> {
     }
 }
 
-use wpso_core::effect::{classify, Class};
+use wpso_core::effect::{Class, classify};
 
 /// Whether an opcode's result is bool (comparisons and logicals).
 fn defines_bool_result(opcode: Opcode) -> bool {
@@ -538,10 +781,10 @@ fn live_out_sets(module: &Module, function_index: u32) -> Vec<BTreeSet<ValueId>>
                             Some(block.0)
                         }
                     };
-                    if let Some(def_block) = def_block {
-                        if def_block != block.id.0 {
-                            sets[def_block as usize].insert(used);
-                        }
+                    if let Some(def_block) = def_block
+                        && def_block != block.id.0
+                    {
+                        sets[def_block as usize].insert(used);
                     }
                 }
             }
@@ -668,10 +911,128 @@ pub fn rebuild_module(module: &Module, config: &JobConfig) -> RebuiltModule {
         functions,
         values,
     };
+    prune_types(&mut rebuilt);
     rebuilt.sort_tables();
     RebuiltModule {
         module: rebuilt,
         function_reports,
         value_maps,
+    }
+}
+
+/// Prunes type-table entries no definition, parameter, return type,
+/// struct field, or surviving type references (a folded checked
+/// site leaves its bool aux type unused), renumbering the
+/// survivors in their original order so the printed module
+/// reparses to the same table.
+fn prune_types(module: &mut Module) {
+    let mut alive = vec![false; module.types.len()];
+    let mut work: Vec<TypeId> = Vec::new();
+    for function in &module.functions {
+        for param in &function.params {
+            work.push(param.ty);
+        }
+        work.push(function.return_type);
+    }
+    for value in &module.values {
+        work.push(value.1);
+    }
+    for struct_decl in &module.structs {
+        for ty in &struct_decl.field_types {
+            work.push(*ty);
+        }
+    }
+    while let Some(ty) = work.pop() {
+        let index = ty.0 as usize;
+        if index >= alive.len() || alive[index] {
+            continue;
+        }
+        alive[index] = true;
+        if let Some(element) = module.types[index].element {
+            work.push(element);
+        }
+    }
+    let mut mapping = vec![TypeId(0); module.types.len()];
+    let mut types: Vec<TirType> = Vec::new();
+    for (index, is_alive) in alive.iter().enumerate() {
+        if *is_alive {
+            mapping[index] = TypeId(types.len() as u32);
+            types.push(module.types[index]);
+        }
+    }
+    if types.len() == module.types.len() {
+        return;
+    }
+    let resolve = |ty: &mut TypeId, mapping: &[TypeId]| {
+        if let Some(new) = mapping.get(ty.0 as usize) {
+            *ty = *new;
+        }
+    };
+    module.types = types;
+    for function in &mut module.functions {
+        for param in &mut function.params {
+            resolve(&mut param.ty, &mapping);
+        }
+        resolve(&mut function.return_type, &mapping);
+    }
+    for value in &mut module.values {
+        resolve(&mut value.1, &mapping);
+    }
+    for struct_decl in &mut module.structs {
+        for ty in &mut struct_decl.field_types {
+            resolve(ty, &mapping);
+        }
+    }
+    for ty in &mut module.types {
+        if let Some(element) = &mut ty.element {
+            resolve(element, &mapping);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unchecked_of;
+    use wpso_core::semantics::eval;
+    use wpso_tir::model::{Opcode, TypeKind};
+
+    /// Block rule `checked.result_unchecked`: with the trap flag a
+    /// decided non-trap constant, the checked result equals the
+    /// unchecked counterpart's result. Exhaustive over 8-bit
+    /// operands; trapping operand pairs (whose flags decide to
+    /// trap) are outside the rule and skipped. Checked div and rem
+    /// have no counterpart (the plain forms trap) and must fail
+    /// closed.
+    #[test]
+    fn checked_result_matches_unchecked_when_non_trapping() {
+        assert_eq!(unchecked_of(Opcode::CheckedDiv), None);
+        assert_eq!(unchecked_of(Opcode::CheckedRem), None);
+        for checked in [
+            Opcode::CheckedAdd,
+            Opcode::CheckedSub,
+            Opcode::CheckedMul,
+            Opcode::CheckedShl,
+            Opcode::CheckedShr,
+        ] {
+            let unchecked = unchecked_of(checked)
+                .unwrap_or_else(|| panic!("{checked:?} has no unchecked counterpart"));
+            for a in 0u64..=255 {
+                for b in 0u64..=255 {
+                    let Some(outcome) = eval(checked, TypeKind::U8, a, b) else {
+                        continue;
+                    };
+                    if outcome.flag != Some(false) {
+                        continue;
+                    }
+                    let plain = eval(unchecked, TypeKind::U8, a, b)
+                        .unwrap_or_else(|| panic!("{unchecked:?}({a}, {b}) did not evaluate"));
+                    assert_eq!(
+                        outcome.result & 0xff,
+                        plain.result & 0xff,
+                        "{checked:?}({a}, {b}) result mismatch"
+                    );
+                }
+            }
+        }
     }
 }

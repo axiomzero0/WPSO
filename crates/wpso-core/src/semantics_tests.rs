@@ -4,8 +4,7 @@
 #![allow(
     clippy::cast_sign_loss,
     clippy::cast_possible_wrap,
-    clippy::cast_possible_truncation,
-
+    clippy::cast_possible_truncation
 )]
 
 //! Evaluator tests: exhaustive over the 8-bit domains, boundary sets
@@ -18,7 +17,7 @@
 //! from LLVM's plain (no `nsw`/`nuw`) instructions; comparison
 //! signedness from the left operand's type.
 
-use crate::semantics::{bit_width, eval, eval_float, mask, EvalOutcome};
+use crate::semantics::{EvalOutcome, bit_width, eval, eval_float, mask};
 use wpso_tir::model::{Opcode, TypeKind};
 
 /// The independent oracle: computes in `i64`/`u128` (which cannot
@@ -26,13 +25,7 @@ use wpso_tir::model::{Opcode, TypeKind};
 /// the width's own signed or unsigned range, mirroring the LLVM
 /// `*_with_overflow` intrinsic semantics without sharing code with
 /// the evaluator.
-fn rust_checked(
-    opcode: Opcode,
-    signed: bool,
-    a: u64,
-    b: u64,
-    width: u32,
-) -> Option<EvalOutcome> {
+fn rust_checked(opcode: Opcode, signed: bool, a: u64, b: u64, width: u32) -> Option<EvalOutcome> {
     let sign = 64 - width;
     let x = ((a << sign) as i64) >> sign;
     let y = ((b << sign) as i64) >> sign;
@@ -234,7 +227,14 @@ fn wider_widths_hit_boundaries() {
             (1 << (width - 1)) + 1,
         ]
     };
-    for kind in [TypeKind::I16, TypeKind::U16, TypeKind::I32, TypeKind::U32, TypeKind::I64, TypeKind::U64] {
+    for kind in [
+        TypeKind::I16,
+        TypeKind::U16,
+        TypeKind::I32,
+        TypeKind::U32,
+        TypeKind::I64,
+        TypeKind::U64,
+    ] {
         for a in boundaries(kind) {
             for b in boundaries(kind) {
                 for opcode in [
@@ -254,16 +254,12 @@ fn wider_widths_hit_boundaries() {
                     // Every combination must either evaluate or be one
                     // of the two documented exclusions.
                     let outcome = eval(opcode, kind, a, b);
-                    if matches!(
-                        opcode,
-                        Opcode::CheckedDiv | Opcode::CheckedRem
-                    ) && kind.is_signed_integer()
+                    if matches!(opcode, Opcode::CheckedDiv | Opcode::CheckedRem)
+                        && kind.is_signed_integer()
                     {
                         // Minimum by minus one is excluded; everything
                         // else is defined.
-                        if a == 1 << (bit_width(kind) - 1)
-                            && b == mask(bit_width(kind))
-                        {
+                        if a == 1 << (bit_width(kind) - 1) && b == mask(bit_width(kind)) {
                             assert!(outcome.is_none());
                             continue;
                         }

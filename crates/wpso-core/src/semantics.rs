@@ -122,10 +122,9 @@ pub fn eval(opcode: Opcode, kind: TypeKind, lhs: u64, rhs: u64) -> Option<EvalOu
         Opcode::CheckedMul => Some(eval_checked_mul(signed, width, a, b)),
         Opcode::CheckedDiv => eval_checked_div(signed, width, a, b),
         Opcode::CheckedRem => eval_checked_rem(signed, width, a, b),
-        Opcode::CheckedShl
-        | Opcode::CheckedShr
-        | Opcode::WrappingShl
-        | Opcode::WrappingShr => eval_shift(opcode, signed, width, a, b),
+        Opcode::CheckedShl | Opcode::CheckedShr | Opcode::WrappingShl | Opcode::WrappingShr => {
+            eval_shift(opcode, signed, width, a, b)
+        }
         Opcode::WrappingAdd
         | Opcode::WrappingSub
         | Opcode::WrappingMul
@@ -310,10 +309,7 @@ fn eval_wrapping_and_plain(
         }
         _ => unreachable!("wrapping family covers these opcodes"),
     };
-    Some(EvalOutcome {
-        result,
-        flag: None,
-    })
+    Some(EvalOutcome { result, flag: None })
 }
 
 /// Comparisons, with signedness from the operand type.
@@ -349,10 +345,7 @@ fn eval_logical(opcode: Opcode, width: u32, a: u64, b: u64) -> EvalOutcome {
         Opcode::BitNot => (!a) & mask(width),
         _ => unreachable!("logical family covers these opcodes"),
     };
-    EvalOutcome {
-        result,
-        flag: None,
-    }
+    EvalOutcome { result, flag: None }
 }
 
 /// The signed minimum of a width, as sign-extended bits.
