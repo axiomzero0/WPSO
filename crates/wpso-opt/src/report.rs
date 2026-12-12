@@ -14,7 +14,6 @@
 //! and the acceptance gate) and what was searched (per-block budgets
 //! and saturation status); it never states optimality.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::rebuild::{FunctionReport, RebuiltModule, rebuild_module};
