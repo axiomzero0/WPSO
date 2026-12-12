@@ -1,4 +1,4 @@
-# WPSO — Whole-Program Superoptimization System (initial implementation)
+# WPSO an Whole-Program Superoptimization System (initial implementation)
 
 WPSO is a static, proof-conscious superoptimizer. This repository
 implements the WPSO architecture (WPSO-Design.md) for its first-stage
