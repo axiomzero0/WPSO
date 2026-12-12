@@ -109,6 +109,61 @@ std::string read_file(const char* path) {
     return data;
 }
 
+// Whether a name's bytes can appear on one line of the WPSO text
+// form: well-formed UTF-8 without control characters. The
+// interner's pre-seeded encoding spellings carry raw bytes that are
+// not UTF-8, and those name ids resolve through the format's
+// `_n<id>` fallback instead.
+bool is_dumpable_text(std::string_view view) noexcept {
+    if (view.empty()) {
+        return false;
+    }
+    std::size_t i = 0;
+    while (i < view.size()) {
+        const unsigned char byte = static_cast<unsigned char>(view[i]);
+        if (byte < 0x20U || byte == 0x7FU) {
+            return false;
+        }
+        if (byte < 0x80U) {
+            i += 1;
+            continue;
+        }
+        std::size_t continuation = 0;
+        std::uint32_t code = 0;
+        std::uint32_t minimum = 0;
+        if ((byte & 0xE0U) == 0xC0U) {
+            continuation = 1;
+            code = byte & 0x1FU;
+            minimum = 0x80U;
+        } else if ((byte & 0xF0U) == 0xE0U) {
+            continuation = 2;
+            code = byte & 0x0FU;
+            minimum = 0x800U;
+        } else if ((byte & 0xF8U) == 0xF0U) {
+            continuation = 3;
+            code = byte & 0x07U;
+            minimum = 0x10000U;
+        } else {
+            return false;
+        }
+        if (i + continuation >= view.size()) {
+            return false;
+        }
+        for (std::size_t k = 1; k <= continuation; k += 1) {
+            const unsigned char next = static_cast<unsigned char>(view[i + k]);
+            if ((next & 0xC0U) != 0x80U) {
+                return false;
+            }
+            code = (code << 6U) | (next & 0x3FU);
+        }
+        if (code < minimum || (code >= 0xD800U && code <= 0xDFFFU) || code > 0x10FFFFU) {
+            return false;
+        }
+        i += continuation + 1;
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -165,10 +220,19 @@ int main(int argc, char** argv) {
     const ir::TirModule& module = tir_builder.result();
 
     std::printf("tir 1\n");
-    std::printf("names %u\n", interner.size());
+    std::uint32_t printable_names = 0;
     for (std::uint32_t id = 1; id <= interner.size(); id += 1) {
-        std::printf("%u: %.*s\n", id, static_cast<int>(interner.view(id).size()),
-                    interner.view(id).data());
+        if (is_dumpable_text(interner.view(id))) {
+            printable_names += 1;
+        }
+    }
+    std::printf("names %u\n", printable_names);
+    for (std::uint32_t id = 1; id <= interner.size(); id += 1) {
+        const std::string_view view = interner.view(id);
+        if (!is_dumpable_text(view)) {
+            continue;
+        }
+        std::printf("%u: %.*s\n", id, static_cast<int>(view.size()), view.data());
     }
     std::printf("structs %u\n", module.struct_count);
     for (std::uint32_t s = 0; s < module.struct_count; s += 1) {
