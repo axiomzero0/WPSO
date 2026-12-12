@@ -1,0 +1,19 @@
+[package]
+name = "wpso-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "WPSO superoptimizer command-line driver"
+
+[[bin]]
+name = "wpso"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+wpso-tir = { path = "../wpso-tir" }
+wpso-core = { path = "../wpso-core" }
+wpso-opt = { path = "../wpso-opt" }

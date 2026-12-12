@@ -1,0 +1,15 @@
+[package]
+name = "wpso-opt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "wpso-opt component of the WPSO superoptimizer"
+
+[lints]
+workspace = true
+
+[dependencies]
+wpso-tir = { path = "../wpso-tir" }
+wpso-core = { path = "../wpso-core" }
+wpso-rules = { path = "../wpso-rules" }
