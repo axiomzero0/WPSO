@@ -358,7 +358,7 @@ int main(int argc, char** argv) {
                         ins.opcode == ir::TirOpcode::cmp_eq || ins.opcode == ir::TirOpcode::cmp_ne
                         || ins.opcode == ir::TirOpcode::cmp_lt || ins.opcode == ir::TirOpcode::cmp_le
                         || ins.opcode == ir::TirOpcode::cmp_gt || ins.opcode == ir::TirOpcode::cmp_ge;
-                    const ir::TirTypeKind token_kind =
+                    const auto token_kind =
                         is_comparison && ins.lhs.id != 0U ? ins.lhs.type.kind : ins.result.type.kind;
                     if (ins.aux.id != 0U) {
                         std::printf(" %s v%u, v%u aux v%u", type_name(token_kind),
